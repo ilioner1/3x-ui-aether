@@ -148,7 +148,7 @@ function saveSidebarPinned(pinned: boolean) {
 }
 
 export default function AppSidebar() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { isDark, isUltra, toggleTheme, toggleUltra } = useTheme();
   const { open: openCommandPalette } = useCommandPalette();
   const navigate = useNavigate();
@@ -326,23 +326,23 @@ export default function AppSidebar() {
       {
         key: 'workspace',
         type: 'group',
-        label: t('menu.panelWorkspace', 'Workspace'),
+        label: i18n.language.startsWith('fa') ? 'فضای کار' : 'Workspace',
         children: toMenuItems(workspace),
       },
       {
         key: 'access',
         type: 'group',
-        label: t('menu.panelAccess', 'Administration'),
+        label: i18n.language.startsWith('fa') ? 'مدیریت ادمین‌ها' : 'Administration',
         children: toMenuItems(access),
       },
       {
         key: 'system',
         type: 'group',
-        label: t('menu.panelSystem', 'System'),
+        label: i18n.language.startsWith('fa') ? 'سیستم' : 'System',
         children: toMenuItems(system),
       },
     ];
-  }, [navItems, t, toMenuItems]);
+  }, [navItems, i18n.language, toMenuItems]);
 
   const openLink = useCallback(
     async (key: string) => {
