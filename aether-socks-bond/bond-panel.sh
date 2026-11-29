@@ -7,7 +7,8 @@ if (( EUID != 0 )) || [[ ! -d /run/systemd/system ]]; then
     exit 1
 fi
 
-installer="$(cd -- "$(dirname -- "$0")" && pwd)/install-service.sh"
+source_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
+installer="$source_dir/install-service.sh"
 
 accent='' dim='' reset=''
 if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then
@@ -226,6 +227,78 @@ remove_tunnel() {
         echo "Tunnel removed."
 }
 
+extend_ipv6_peers() {
+    local peers
+    select_tunnel || return 1
+    peers="/opt/aether-bond/$selected/peers-masque.txt"
+    if [[ $selected != client* || ! -f $peers ]] ||
+        ! grep -Fq -- '--aether-mode masque' "/etc/systemd/system/$unit"; then
+        echo "Choose an installed MASQUE client."
+        return 1
+    fi
+    python3 - "$peers" "$source_dir/peers-masque.txt" <<'PY'
+import ipaddress
+import os
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+installed, bundled = map(Path, sys.argv[1:])
+original = installed.read_text(encoding="utf-8")
+
+def addresses(contents):
+    for line in contents.splitlines():
+        if entry := line.partition("#")[0].strip():
+            yield ipaddress.ip_address(entry)
+
+current = list(addresses(original))
+seen = set(current)
+new = [
+    peer for peer in dict.fromkeys(addresses(bundled.read_text(encoding="ascii")))
+    if peer.version == 6 and peer not in seen
+]
+if len(current) + len(new) > 10000:
+    sys.exit("Adding the IPv6 candidates would exceed the 10,000-peer limit.")
+if new:
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=installed.parent, delete=False
+    ) as staged:
+        try:
+            os.fchmod(staged.fileno(), stat.S_IMODE(installed.stat().st_mode))
+            staged.write(original.rstrip() + "\n\n# Bundled IPv6 MASQUE candidates\n")
+            staged.writelines(f"{peer}\n" for peer in new)
+            staged.close()
+            os.replace(staged.name, installed)
+        finally:
+            Path(staged.name).unlink(missing_ok=True)
+print(f"Added {len(new)} IPv6 candidates. The client reads the list on its next discovery pass.")
+PY
+}
+
+update_tunnel_core() (
+    local directory staged backup
+    select_tunnel || return 1
+    directory="/opt/aether-bond/$selected"
+    [[ -f $directory/bond.py ]] || return 1
+    if ! "$directory/.venv/bin/python" -c 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())' "$source_dir/bond.py"; then
+        return 1
+    fi
+    staged=$(mktemp -d "$directory/.update.XXXXXX") || return 1
+    trap 'rm -rf -- "$staged"' EXIT
+    backup="$staged/previous.py"
+    cp -p -- "$directory/bond.py" "$backup" &&
+        install -m 0644 "$source_dir/bond.py" "$staged/new.py" &&
+        mv -f -- "$staged/new.py" "$directory/bond.py" || return 1
+    if systemctl is-active --quiet "$unit" && ! systemctl restart "$unit"; then
+        mv -f -- "$backup" "$directory/bond.py"
+        systemctl restart "$unit"
+        echo "Update failed. Previous core restored." >&2
+        return 1
+    fi
+    echo "Tunnel core updated."
+)
+
 while true; do
     printf '\n%s========= AETHER BOND =========%s\n' "$accent" "$reset"
     printf '\n%sMonitor%s\n' "$dim" "$reset"
@@ -233,7 +306,8 @@ while true; do
     printf '\n%sManage%s\n' "$dim" "$reset"
     printf '%s\n' '  [4] Install / add tunnel' '  [5] Change client destination' \
         '  [6] Show gateway pairing token' '  [7] Restart tunnel' \
-        '  [8] Remove tunnel' '  [0] Exit'
+        '  [8] Remove tunnel' '  [9] Add bundled IPv6 candidates' \
+        ' [10] Update installed tunnel core' '  [0] Exit'
     read -rp "Select: " action || exit 0
     case $action in
         1) list_tunnels ;;
@@ -247,6 +321,8 @@ while true; do
            fi ;;
         7) select_tunnel && systemctl restart "$unit" ;;
         8) remove_tunnel ;;
+        9) extend_ipv6_peers ;;
+        10) update_tunnel_core ;;
         0) exit 0 ;;
         *) echo "Invalid option." ;;
     esac

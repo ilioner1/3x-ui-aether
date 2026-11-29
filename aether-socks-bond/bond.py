@@ -51,9 +51,8 @@ class Lane:
 class Pool:
     def __init__(self):
         self.lanes = []
-        self.positions = {True: 0, False: 0, 4: 0, 6: 0}
+        self.positions = {True: 0, False: 0}
         self.families = {4: [], 6: []}
-        self.next_family = 4
         self.available = asyncio.Event()
         self.last_online = time.monotonic()
         self.closed = False
@@ -73,8 +72,9 @@ class Pool:
             self.available.clear()
             self.last_online = time.monotonic()
 
-    def choose_lane(self, lanes, position):
-        start = self.positions[position] % len(lanes)
+    def select_lane(self, is_data):
+        lanes = self.lanes
+        start = self.positions[is_data] % len(lanes)
         index = start
         lane = lanes[index]
         least_buffered = lane.buffered
@@ -86,21 +86,6 @@ class Pool:
             buffered = candidate.buffered
             if buffered < least_buffered:
                 index, lane, least_buffered = candidate_index, candidate, buffered
-        return lane, index, least_buffered
-
-    def select_lane(self, is_data):
-        if is_data and self.families[4] and self.families[6]:
-            family = self.next_family
-            lane, index, buffered = self.choose_lane(self.families[family], family)
-            if buffered >= 2 * CHUNK:
-                other = 10 - family
-                candidate, candidate_index, candidate_buffered = self.choose_lane(self.families[other], other)
-                if candidate_buffered < buffered:
-                    family, lane, index = other, candidate, candidate_index
-            self.positions[family] = index + 1
-            self.next_family = 10 - family
-            return lane
-        lane, index, _ = self.choose_lane(self.lanes, is_data)
         self.positions[is_data] = index + 1
         return lane
 
