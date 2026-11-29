@@ -142,6 +142,11 @@ jobs:
           systemctl is-active --quiet aether-bond-gateway-extra aether-bond-client-extra
           sudo env BOND_INSTANCE=cdn-test BOND_LISTEN_PORT=1082 BOND_PAIRING_TOKEN_FILE="$test_dir/named-pairing" bash install-service.sh pair-cdn wss://tun.invalid:8443/bond
           systemctl show -p ExecStart --value aether-bond-client-cdn-test | grep -F -- '--cdn-only'
+          printf '14\nclient-extra\n172.67.193.59 104.18.37.228\n0\n' |
+            sudo bash bond-panel.sh | grep -F 'Saved 2 custom CDN IPs'
+          sudo grep -Fx '104.18.37.228' /opt/aether-bond/client-extra/cdn-edges.txt
+          printf '14\nclient-extra\ndns\n0\n' | sudo bash bond-panel.sh | grep -F 'CDN DNS discovery selected.'
+          test ! -e /opt/aether-bond/client-extra/cdn-edges.txt
           sudo ss -Hltn 'sport = :1082' | grep -F '127.0.0.1:1082'
           printf '8\nclient-cdn-test\nclient-cdn-test\n0\n' | sudo bash bond-panel.sh | grep -F 'Tunnel removed.'
           printf '8\nclient-extra\nclient-extra\n0\n' | sudo bash bond-panel.sh | grep -F 'Tunnel removed.'

@@ -153,6 +153,15 @@ async def verify_hybrid():
     assert bond.cloudflare_edges(map(sample, (
         "188.114.96.3", "188.114.96.3", "2606:4700::1", "213.189.26.86"
     ))) == ["188.114.96.3", "2606:4700::1"]
+    assert bond.custom_cdn_edges([
+        "172.67.193.59", "104.18.37.228", "172.67.193.59"
+    ]) == ["172.67.193.59", "104.18.37.228"]
+    try:
+        bond.custom_cdn_edges(["213.189.26.86"])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Direct origin appeared in the custom CDN list")
     with tempfile.TemporaryDirectory() as temporary:
         binary = Path(temporary) / "aether"
         binary.touch()

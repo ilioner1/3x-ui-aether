@@ -47,11 +47,18 @@ permits four pending CDN checks and reserves at most 16 of the 700 available
 path slots for CDN. Actual online path count depends on eligible addresses.
 The client logs `transport=CDN/wss` and `transport=WARP/masque` when paths connect.
 
+On either CDN client, option 14 overrides DNS discovery with up to 32 hand-picked
+IPv4/IPv6 addresses from Cloudflare's published network ranges. The client uses
+only the listed addresses while a list is configured. It keeps the WSS hostname
+for TLS certificate verification and Cloudflare routing. Enter `dns` to go back
+to DNS discovery. This list does not change MASQUE peers. The CDN client
+checks the new list on the next discovery pass.
+
 For a separate SOCKS listener using Cloudflare CDN alone, select menu options
 4 and then 3, choose an unused client name and port, and enter the same WSS
 URL and gateway pairing token. This mode uses the hostname's normal public
 TLS certificate and does not start Aether. In either CDN mode, multiple
-connections are only possible when DNS returns multiple eligible addresses.
+connections require multiple working CDN addresses from DNS or option 14.
 
 The menu lists existing services and provides status, recent logs, install,
 destination change, gateway pairing token, restart and removal. The original

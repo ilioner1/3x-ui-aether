@@ -519,6 +519,46 @@ EOF
     printf 'CDN endpoint: wss://%s:%s/bond\n' "$hostname" "$port"
 }
 
+configure_cdn_edges() {
+    local directory entries
+    select_tunnel || return 1
+    if [[ $selected != client* ]]; then
+        echo "Choose an installed client."
+        return 1
+    fi
+    directory="/opt/aether-bond/$selected"
+    read -rp "CDN IPs separated by spaces (type dns to use the DNS list): " entries || return 1
+    if [[ $entries == dns ]]; then
+        rm -f -- "$directory/cdn-edges.txt" && echo "CDN DNS discovery selected."
+        return
+    fi
+    "$directory/.venv/bin/python" - "$source_dir" "$directory" "$entries" <<'PY'
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+from bond import custom_cdn_edges
+
+directory, entries = sys.argv[2:]
+try:
+    peers = custom_cdn_edges(entries.replace(",", " ").split())
+except ValueError as error:
+    sys.exit(str(error))
+
+with tempfile.NamedTemporaryFile(mode="w", encoding="ascii", dir=directory, delete=False) as staged:
+    try:
+        os.fchmod(staged.fileno(), 0o644)
+        staged.writelines(f"{peer}\n" for peer in peers)
+        staged.close()
+        os.replace(staged.name, Path(directory) / "cdn-edges.txt")
+    finally:
+        Path(staged.name).unlink(missing_ok=True)
+print(f"Saved {len(peers)} custom CDN IPs for the next discovery pass.")
+PY
+}
+
 while true; do
     printf '\n%s========= AETHER BOND =========%s\n' "$accent" "$reset"
     printf '\n%sMonitor%s\n' "$dim" "$reset"
@@ -529,7 +569,8 @@ while true; do
         '  [8] Remove tunnel' '  [9] Add bundled IPv6 candidates' \
         ' [10] Update installed tunnel core' ' [11] Configure MASQUE + CDN' \
         ' [12] Configure gateway CDN TLS listener (manual)' \
-        ' [13] Issue SSL and activate CDN (automatic)' '  [0] Exit'
+        ' [13] Issue SSL and activate CDN (automatic)' \
+        ' [14] Set custom CDN IPs' '  [0] Exit'
     read -rp "Select: " action || exit 0
     case $action in
         1) list_tunnels ;;
@@ -548,6 +589,7 @@ while true; do
         11) configure_hybrid ;;
         12) configure_cdn_listener ;;
         13) configure_cdn_listener automatic ;;
+        14) configure_cdn_edges ;;
         0) exit 0 ;;
         *) echo "Invalid option." ;;
     esac

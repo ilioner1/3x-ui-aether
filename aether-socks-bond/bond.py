@@ -34,6 +34,7 @@ MAX_PENDING_PATHS = 32
 SESSION_GRACE = 45
 HYBRID_PATH_LIMIT = 700
 CDN_PATH_LIMIT = 16
+CDN_EDGE_LIST_LIMIT = 32
 CDN_HTTPS_PORTS = {443, 2053, 2083, 2087, 2096, 8443}
 CLOUDFLARE_EDGE_NETWORKS = tuple(map(ipaddress.ip_network, (
     "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "104.16.0.0/13",
@@ -492,12 +493,23 @@ async def connect_lane(args, authority, address, instance, session, active, sele
             print(f"Path offline {address} {path_counts()}", flush=True)
 
 
+def is_cloudflare_edge(address):
+    peer = ipaddress.ip_address(address)
+    return any(peer in network for network in CLOUDFLARE_EDGE_NETWORKS)
+
+
 def cloudflare_edges(resolved):
     addresses = dict.fromkeys(item[4][0] for item in resolved)
-    return [
-        address for address in addresses
-        if any(ipaddress.ip_address(address) in network for network in CLOUDFLARE_EDGE_NETWORKS)
-    ]
+    return [address for address in addresses if is_cloudflare_edge(address)]
+
+
+def custom_cdn_edges(addresses):
+    peers = list(dict.fromkeys(str(ipaddress.ip_address(address)) for address in addresses))
+    if not peers or len(peers) > CDN_EDGE_LIST_LIMIT:
+        raise ValueError(f"Enter between 1 and {CDN_EDGE_LIST_LIMIT} unique CDN IPs.")
+    if any(not is_cloudflare_edge(peer) for peer in peers):
+        raise ValueError("Use only Cloudflare addresses from its published network ranges.")
+    return peers
 
 
 async def discovery(args, authority, session, instance=None):
@@ -514,12 +526,19 @@ async def discovery(args, authority, session, instance=None):
                 ipv6 = [address for address in addresses if ":" in address]
                 addresses = [address for pair in zip_longest(ipv4, ipv6) for address in pair if address]
             if getattr(args, "cdn", False):
-                resolved = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(
-                    authority.hostname, authority.port or 443, type=socket.SOCK_STREAM
-                ), timeout=5)
-                addresses = cloudflare_edges(resolved)
-                if not addresses:
-                    raise ValueError("CDN hostname did not resolve to a published Cloudflare edge")
+                edge_file = Path(__file__).with_name("cdn-edges.txt")
+                try:
+                    addresses = custom_cdn_edges(
+                        line.partition("#")[0].strip() for line in edge_file.read_text(encoding="ascii").splitlines()
+                        if line.partition("#")[0].strip()
+                    )
+                except FileNotFoundError:
+                    resolved = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(
+                        authority.hostname, authority.port or 443, type=socket.SOCK_STREAM
+                    ), timeout=5)
+                    addresses = cloudflare_edges(resolved)
+                    if not addresses:
+                        raise ValueError("CDN hostname did not resolve to a published Cloudflare edge")
             elif not addresses:
                 if getattr(args, "aether_bin", None):
                     raise ValueError("WARP mode requires a non-empty list of Cloudflare peers")
