@@ -5,6 +5,30 @@ WebSocket connections. The gateway performs outbound TCP connections. Each
 logical stream has a sequence number space, a receive window, cumulative
 acknowledgements and retransmission if a path drops.
 
+## Update installed services
+
+This branch ships the original MASQUE Bond core with 300 IPv4 and 301 IPv6
+MASQUE candidates. On each host, download the current package into a new
+directory:
+
+    bond_update=$(mktemp -d) &&
+    curl -fsSL --retry 3 https://raw.githubusercontent.com/ilioner1/3x-ui-aether/aether-socks-bond/downloads/aether-socks-bond.zip -o "$bond_update/bond.zip" &&
+    unzip -q "$bond_update/bond.zip" -d "$bond_update" &&
+    cd "$bond_update/aether-socks-bond"
+
+Run the updater first on the existing gateway and then on the existing MASQUE
+client. Replace the example service names with the names on your hosts.
+Legacy services without a name suffix use aether-bond-gateway.service or
+aether-bond-client.service.
+
+    sudo python3 update-bond.py aether-bond-gateway-babat.service
+    sudo python3 update-bond.py aether-bond-client-babat.service
+
+The updater uses the existing systemd unit, ports, and credentials. It preserves
+custom peer entries and creates a backup before writing installed files.
+A core replacement restarts the selected service and briefly interrupts
+connections. A peer-list-only change is picked up by discovery.
+
 ## Install as systemd services
 
 The installer is for Linux hosts running systemd 247+ with Python 3.11+,
@@ -63,7 +87,7 @@ The Iran connector has logged a successful gateway handshake through
 pass the same gateway check from the Iran host.
 
 The defaults also include the upstream IPv6 gateway `2606:4700:103::1`
-and 96 candidates in its WARP MASQUE prefix, `2606:4700:103::/48`.
+and 300 candidates in its WARP MASQUE prefix, `2606:4700:103::/48`.
 These use Aether's IPv4-embedded IPv6 address format and the bundled IPv4
 peer list as a source. They are candidates and require working IPv6 access
 from the Iran host. The gateway URL can remain IPv4.
@@ -89,7 +113,7 @@ whose write buffers are backed up when another socket is ready. One stream
 can have 512 unacknowledged frames in flight, and the session bounds its
 retransmission and reordering buffers. IPs may share a Cloudflare edge or
 network link, so throughput depends on the capacity, latency and loss of the
-actual paths. Update the gateway and the client together to use the new window.
+actual paths.
 
 In MASQUE mode, discovery alternates between IPv4 and IPv6 candidates. While
 both families have writable paths, uploads and downloads alternate families
