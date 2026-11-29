@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import contextlib
+import ipaddress
 import datetime
 import json
 import os
@@ -156,6 +157,14 @@ async def verify_hybrid():
     assert bond.custom_cdn_edges([
         "172.67.193.59", "104.18.37.228", "172.67.193.59"
     ]) == ["172.67.193.59", "104.18.37.228"]
+    automatic = bond.sample_cdn_edges()
+    assert len(automatic) == bond.CDN_EDGE_LIST_LIMIT
+    assert bond.custom_cdn_edges(automatic) == automatic
+    assert {"172.67.193.59", "104.18.37.228"} <= set(automatic)
+    assert all(
+        any(ipaddress.ip_address(peer) in network for peer in automatic)
+        for network in bond.CLOUDFLARE_EDGE_NETWORKS if network.version == 4
+    )
     try:
         bond.custom_cdn_edges(["213.189.26.86"])
     except ValueError:

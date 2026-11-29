@@ -527,7 +527,7 @@ configure_cdn_edges() {
         return 1
     fi
     directory="/opt/aether-bond/$selected"
-    read -rp "CDN IPs separated by spaces (type dns to use the DNS list): " entries || return 1
+    read -rp "CDN IPs separated by spaces (auto for a sample, dns for DNS): " entries || return 1
     if [[ $entries == dns ]]; then
         rm -f -- "$directory/cdn-edges.txt" && echo "CDN DNS discovery selected."
         return
@@ -539,11 +539,11 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, sys.argv[1])
-from bond import custom_cdn_edges
+from bond import custom_cdn_edges, sample_cdn_edges
 
 directory, entries = sys.argv[2:]
 try:
-    peers = custom_cdn_edges(entries.replace(",", " ").split())
+    peers = sample_cdn_edges() if entries == "auto" else custom_cdn_edges(entries.replace(",", " ").split())
 except ValueError as error:
     sys.exit(str(error))
 
@@ -555,7 +555,7 @@ with tempfile.NamedTemporaryFile(mode="w", encoding="ascii", dir=directory, dele
         os.replace(staged.name, Path(directory) / "cdn-edges.txt")
     finally:
         Path(staged.name).unlink(missing_ok=True)
-print(f"Saved {len(peers)} custom CDN IPs for the next discovery pass.")
+print(f"Saved {len(peers)} CDN candidates for the next discovery pass.")
 PY
 }
 

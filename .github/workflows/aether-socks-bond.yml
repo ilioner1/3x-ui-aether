@@ -142,8 +142,13 @@ jobs:
           systemctl is-active --quiet aether-bond-gateway-extra aether-bond-client-extra
           sudo env BOND_INSTANCE=cdn-test BOND_LISTEN_PORT=1082 BOND_PAIRING_TOKEN_FILE="$test_dir/named-pairing" bash install-service.sh pair-cdn wss://tun.invalid:8443/bond
           systemctl show -p ExecStart --value aether-bond-client-cdn-test | grep -F -- '--cdn-only'
+          printf '14\nclient\nauto\n0\n' |
+            sudo bash bond-panel.sh | grep -F 'Saved 32 CDN candidates'
+          test "$(wc -l </opt/aether-bond/client/cdn-edges.txt)" = 32
+          grep -Fx '172.67.193.59' /opt/aether-bond/client/cdn-edges.txt
+          grep -Fx '104.18.37.228' /opt/aether-bond/client/cdn-edges.txt
           printf '14\nclient-extra\n172.67.193.59 104.18.37.228\n0\n' |
-            sudo bash bond-panel.sh | grep -F 'Saved 2 custom CDN IPs'
+            sudo bash bond-panel.sh | grep -F 'Saved 2 CDN candidates'
           sudo grep -Fx '104.18.37.228' /opt/aether-bond/client-extra/cdn-edges.txt
           printf '14\nclient-extra\ndns\n0\n' | sudo bash bond-panel.sh | grep -F 'CDN DNS discovery selected.'
           test ! -e /opt/aether-bond/client-extra/cdn-edges.txt

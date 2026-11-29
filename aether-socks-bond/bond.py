@@ -6,6 +6,7 @@ import hmac
 import ipaddress
 import json
 import os
+import random
 import socket
 import ssl
 import struct
@@ -510,6 +511,20 @@ def custom_cdn_edges(addresses):
     if any(not is_cloudflare_edge(peer) for peer in peers):
         raise ValueError("Use only Cloudflare addresses from its published network ranges.")
     return peers
+
+
+def sample_cdn_edges():
+    rng = random.SystemRandom()
+    networks = [network for network in CLOUDFLARE_EDGE_NETWORKS if network.version == 4]
+    peers = {"172.67.193.59": None, "104.18.37.228": None}
+    while len(peers) < CDN_EDGE_LIST_LIMIT:
+        rng.shuffle(networks)
+        for network in networks:
+            offset = rng.randrange(1, network.num_addresses - 1)
+            peers[str(network.network_address + offset)] = None
+            if len(peers) == CDN_EDGE_LIST_LIMIT:
+                break
+    return list(peers)
 
 
 async def discovery(args, authority, session, instance=None):
