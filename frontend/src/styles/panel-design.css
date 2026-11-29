@@ -4,8 +4,6 @@
   --panel-surface: #fff;
   --panel-line: #e5e5e7;
   --panel-muted: #63636d;
-  --panel-active: #e9e9ec;
-  --panel-sidebar: #f4f4f5;
 }
 
 .is-dark .content-shell,
@@ -14,8 +12,6 @@
   --panel-surface: #111113;
   --panel-line: #27272a;
   --panel-muted: #a1a1aa;
-  --panel-active: #252528;
-  --panel-sidebar: #101012;
 }
 
 .is-ultra .content-shell,
@@ -24,7 +20,7 @@
   --panel-surface: #101013;
 }
 
-.ant-layout > .content-shell {
+.ant-layout > .ant-layout.content-shell {
   min-width: 0;
   background: var(--panel-bg);
 }
