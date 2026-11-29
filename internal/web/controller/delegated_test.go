@@ -57,8 +57,16 @@ func TestDelegatedAccountIsolationAndQuota(t *testing.T) {
 	create(&fc)
 	create(&gc)
 	create(&model.ClientInbound{ClientId: f.Id, InboundId: 100})
-	create(&model.Inbound{Id: 100, Remark: "granted-inbound", Enable: true, Protocol: model.VLESS, Port: 24443, Tag: "test-in-1",
-		Settings: `{"clients":[]}`, StreamSettings: `{"network":"tcp","privateKey":"secret-key"}`})
+	create(&model.Inbound{
+		Id:             100,
+		Remark:         "granted-inbound",
+		Enable:         true,
+		Protocol:       model.VLESS,
+		Port:           24443,
+		Tag:            "test-in-1",
+		Settings:       `{"clients":[]}`,
+		StreamSettings: `{"network":"tcp","privateKey":"secret-key"}`,
+	})
 	create(&model.Inbound{Id: 101, Remark: "ungranted-inbound", Protocol: model.VLESS, Port: 24444, Tag: "test-in-2"})
 	create(&model.DelegatedInboundGrant{GroupID: group.ID, InboundID: 100})
 
