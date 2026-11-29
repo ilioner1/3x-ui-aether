@@ -100,7 +100,7 @@ jobs:
           sudo awk '/Max open files/ {found=($4==16384 && $5==16384)} END {exit !found}' "/proc/$client_pid/limits"
           sudo grep -Fx '2001:4860:4860::8888' /opt/aether-bond/client-extra/peers-masque.txt
           sudo cmp bond.py /opt/aether-bond/client-extra/bond.py
-          printf '11\nclient-extra\nvless://11111111-2222-4333-8444-555555555555@edge.example:2053?security=tls&type=ws\n/usr/bin/true\n0\n' |
+          printf '11\n3\nclient-extra\nvless://11111111-2222-4333-8444-555555555555@edge.example:2053?security=tls&type=ws\n/usr/bin/true\n0\n' |
             sudo bash bond-panel.sh | grep -F 'V2Ray profile saved.'
           sudo test -x /opt/aether-bond/client-extra/xray
           test "$(sudo stat -c '%a' /etc/aether-bond/client-extra/v2ray-profile)" = 600
@@ -111,17 +111,20 @@ jobs:
           printf '10\nclient-extra\n0\n' | sudo bash bond-panel.sh | grep -F 'Tunnel core updated.'
           systemctl is-active --quiet aether-bond-client-extra
           sudo cp /etc/aether-bond/client-extra/v2ray-profile "$test_dir/saved-profile"
-          printf '11\nclient-extra\noff\n0\n' |
-            sudo bash bond-panel.sh | grep -F 'V2Ray paused in configuration.'
+          before=$(systemctl show -p InvocationID --value aether-bond-client-extra)
+          printf '11\n1\nclient-extra\n0\n' |
+            sudo bash bond-panel.sh | grep -F 'V2Ray is off. MASQUE only.'
           test ! -e /etc/systemd/system/aether-bond-client-extra.service.d/61-bond-v2ray.conf
           sudo cmp "$test_dir/saved-profile" /etc/aether-bond/client-extra/v2ray-profile
-          printf '10\nclient-extra\n0\n' | sudo bash bond-panel.sh | grep -F 'Tunnel core updated.'
           systemctl is-active --quiet aether-bond-client-extra
-          test ! -e "/run/credentials/aether-bond-client-extra.service/v2ray-profile"
-          printf '11\nclient-extra\non\n0\n' |
-            sudo bash bond-panel.sh | grep -F 'V2Ray resumed in configuration.'
-          sudo grep -F 'LoadCredential=v2ray-profile:' /etc/systemd/system/aether-bond-client-extra.service.d/61-bond-v2ray.conf
+          sudo test ! -e /run/credentials/aether-bond-client-extra.service/v2ray-profile
+          paused=$(systemctl show -p InvocationID --value aether-bond-client-extra)
+          test -n "$paused" && test "$paused" != "$before"
+          printf '11\n2\nclient-extra\n0\n' |
+            sudo bash bond-panel.sh | grep -F 'V2Ray is on.'
+          sudo test -s /run/credentials/aether-bond-client-extra.service/v2ray-profile
           sudo cmp "$test_dir/saved-profile" /etc/aether-bond/client-extra/v2ray-profile
+          test "$(systemctl show -p InvocationID --value aether-bond-client-extra)" != "$paused"
           printf '8\nclient-extra\nclient-extra\n0\n' | sudo bash bond-panel.sh | grep -F 'Tunnel removed.'
           test ! -e /etc/systemd/system/aether-bond-client-extra.service
           systemctl is-active --quiet aether-bond-client

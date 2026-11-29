@@ -335,23 +335,30 @@ select_masque_client() {
 }
 
 configure_v2ray() (
-    local directory profile binary candidate private dropin staged
+    local action directory profile binary candidate private dropin staged
+    printf '\n  [1] Turn V2Ray off (MASQUE only)\n  [2] Turn V2Ray on\n  [3] Save a VLESS link\n  [0] Back\n'
+    read -rp "V2Ray action: " action || exit 1
+    case $action in
+        0) exit 0 ;;
+        1|2|3) ;;
+        *) echo "Invalid option."; exit 1 ;;
+    esac
     select_masque_client || exit 1
     directory="/opt/aether-bond/$selected"
     private="/etc/aether-bond/$selected"
     dropin="/etc/systemd/system/$unit.d"
     umask 077
-    read -rsp "VLESS WS+TLS link (off to pause, on to resume): " profile || exit 1
-    printf '\n'
-    if [[ $profile == off ]]; then
+    if [[ $action == 1 ]]; then
         rm -f -- "$dropin/61-bond-v2ray.conf" || exit 1
-        systemctl daemon-reload && echo "V2Ray paused in configuration. Apply with option 10."
+        systemctl daemon-reload &&
+            systemctl try-restart "$unit" &&
+            echo "V2Ray is off. MASQUE only."
         exit
     fi
     staged=$(mktemp -d) || exit 1
     trap 'rm -rf -- "$staged"' EXIT
     printf '[Service]\nLoadCredential=v2ray-profile:%s/v2ray-profile\n' "$private" > "$staged/credential.conf" || exit 1
-    if [[ $profile == on ]]; then
+    if [[ $action == 2 ]]; then
         if [[ ! -s $private/v2ray-profile || ! -x $directory/xray ]]; then
             echo "No saved V2Ray configuration. Paste a VLESS link first."
             exit 1
@@ -359,9 +366,12 @@ configure_v2ray() (
         install -d -m 0755 "$dropin" &&
             install -m 0644 "$staged/credential.conf" "$dropin/61-bond-v2ray.conf" &&
             systemctl daemon-reload &&
-            echo "V2Ray resumed in configuration. Apply with option 10."
+            systemctl try-restart "$unit" &&
+            echo "V2Ray is on. MASQUE + V2Ray configured."
         exit
     fi
+    read -rsp "VLESS WS+TLS link: " profile || exit 1
+    printf '\n'
     binary=$(command -v xray || true)
     for candidate in /usr/local/x-ui/bin/xray-linux-* /usr/local/bin/xray; do
         [[ -n $binary ]] && break
@@ -434,7 +444,7 @@ while true; do
     printf '%s\n' '  [4] Install / add tunnel' '  [5] Change client destination' \
         '  [6] Show gateway pairing token' '  [7] Restart tunnel' \
         '  [8] Remove tunnel' '  [9] Add bundled IPv6 candidates' \
-        ' [10] Update installed tunnel core' ' [11] Configure MASQUE + V2Ray' \
+        ' [10] Update installed tunnel core' ' [11] V2Ray on/off and profile' \
         ' [12] Set V2Ray edge IPs' '  [0] Exit'
     read -rp "Select: " action || exit 0
     case $action in

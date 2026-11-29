@@ -25,8 +25,8 @@ address and port. The gateway can be on the same host as the VLESS exit. Xray
 must be available on the Iran server; the menu looks for an existing Xray,
 including the usual X-UI installation.
 
-On the Iran server, select menu option 11 and paste the VLESS link into the
-hidden prompt. Option 12 optionally accepts up to 32 Cloudflare IPv4/IPv6
+On the Iran server, select menu option 11, then 3, and paste the VLESS link
+into the hidden prompt. Option 12 optionally accepts up to 32 Cloudflare IPv4/IPv6
 addresses for that profile. Otherwise the client uses the published Cloudflare
 addresses returned for the address in the link. The selected address changes
 per path while TLS SNI, WebSocket host and path come from the profile.
@@ -39,9 +39,9 @@ Apply option 10 on the client. It restarts the selected service. Inspect
 option 3 for `transport=V2Ray` and `transport=WARP/masque`. Only authenticated
 paths into the same Bond gateway can carry traffic. At most 16 paths are
 reserved for V2Ray. Discovery checks one candidate per second, with up to
-four pending checks, and retires disconnected paths. Enter `off` in option 11
-and apply option 10 to return to MASQUE only while keeping the saved VLESS link.
-Enter `on` in option 11 and apply option 10 to resume using the saved link.
+four pending checks, and retires disconnected paths. Under option 11, use 1
+for MASQUE only or 2 for MASQUE + V2Ray with the saved link. Both actions
+apply immediately and restart the selected client if it is running.
 
 The former native CDN listener and CDN-only installation mode are retired.
 On an existing gateway, option 10 removes the native CDN listener and its
