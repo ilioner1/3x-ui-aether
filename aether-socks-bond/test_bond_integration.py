@@ -150,6 +150,60 @@ async def verify_socks_connection_limit():
     print("PASS: newly accepted SOCKS connections are capped before their handshake")
 
 
+async def verify_gap_recovery():
+    class Socket:
+        def __init__(self):
+            self.transport = self
+            self.frames = []
+
+        def get_write_buffer_size(self):
+            return 0
+
+        async def send(self, message):
+            self.frames.append(message)
+
+    session = bond.Session()
+    session.window = bond.WINDOW
+    primary = bond.Lane(Socket(), 0.01)
+    secondary = bond.Lane(Socket(), 0.01)
+    for lane in (primary, secondary):
+        session.pool.add(lane)
+    stream_id = bytes(16)
+    sender = bond.Stream(session, stream_id)
+    session.streams[stream_id] = sender
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"x" * bond.CHUNK * 2)
+    reader.feed_eof()
+    await sender.upload(reader)
+    assert primary.inflight == 2 and secondary.inflight == 1
+
+    destination = bond.Session()
+    destination.window = bond.WINDOW
+    acknowledgements = bond.Lane(Socket(), 0.01)
+    destination.pool.add(acknowledgements)
+    receiver = bond.Stream(destination, stream_id)
+    receiver.accept(bond.DATA, 1, b"x")
+    receiver.accept(bond.FIN, 2, b"")
+    await receiver.send_ack()
+    message = acknowledgements.websocket.frames.pop()
+    kind, _, sequence = bond.HEADER.unpack_from(message)
+    sender.accept(kind, sequence, message[bond.HEADER.size:])
+    assert set(sender.pending) == {0}
+    assert primary.inflight == 1 and secondary.inflight == 0
+
+    task = session.start(session.maintain())
+    try:
+        await asyncio.wait_for(wait_for(lambda: len(secondary.websocket.frames) == 2), 0.8)
+        assert bond.HEADER.unpack_from(secondary.websocket.frames[-1])[2] == 0
+        sender.accept(bond.ACK, 3, b"")
+        assert not sender.pending
+        assert primary.inflight == secondary.inflight == 0
+    finally:
+        session.close()
+        await asyncio.gather(task, return_exceptions=True)
+    print("PASS: buffered frames are acknowledged and only the missing frame moves to another path")
+
+
 async def verify():
     with tempfile.TemporaryDirectory() as temp:
         directory = Path(temp)
@@ -170,6 +224,7 @@ async def verify():
         jobs.append(session.start(bond.discovery(args, urlsplit(args.url), session)))
         try:
             await wait_for(lambda: len(session.pool.lanes) == 2)
+            assert session.window == bond.WINDOW
             async with bond.connect(args.url, ssl=ssl.create_default_context(cafile=cert), proxy=None) as denied:
                 try:
                     await denied.recv()
@@ -187,11 +242,12 @@ async def verify():
                     await writer.drain()
                     assert (await reader.readexactly(10))[1] == 0
                     lane1, lane2 = session.pool.lanes
-                    data = os.urandom(280000)
+                    data = os.urandom(12 * 1024 * 1024)
                     writer.write(data)
                     await writer.drain()
                     assert await asyncio.wait_for(reader.readexactly(len(data)), 10) == data
                     assert lane1.sent > 0 and lane2.sent > 0
+                    data = os.urandom(280000)
                     writer.write(data)
                     await lane1.websocket.close()
                     await wait_for(lambda: len(session.pool.lanes) == 1)
@@ -217,4 +273,5 @@ async def verify():
 if __name__ == "__main__":
     asyncio.run(verify_500_paths())
     asyncio.run(verify_socks_connection_limit())
+    asyncio.run(verify_gap_recovery())
     asyncio.run(verify())

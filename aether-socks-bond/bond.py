@@ -25,9 +25,12 @@ from aether_transport import lane_dial_options
 OPEN, OK, FAIL, DATA, FIN, ACK, RESET = range(7)
 HEADER = struct.Struct("!B16sI")
 CHUNK = 16 * 1024
-WINDOW = 512
+LEGACY_WINDOW = 512
+WINDOW = 2048
 SESSION_BUFFER_FRAMES = 4096
 RETRY = 1.0
+GAP_RETRY = 0.2
+ACK_DELAY = 0.002
 MAX_STREAMS = 256
 MAX_SOCKS_CONNECTIONS = MAX_STREAMS + 64
 MAX_PENDING_PATHS = 32
@@ -44,10 +47,30 @@ class Lane:
     latency: float
     sent: int = 0
     family: int = 0
+    inflight: int = 0
 
     @property
     def buffered(self):
         return self.websocket.transport.get_write_buffer_size()
+
+
+@dataclass
+class Pending:
+    message: bytes
+    sent_at: float
+    lane: Lane | None = None
+    done: bool = False
+
+    def assign(self, lane):
+        self.release()
+        self.lane = lane
+        lane.inflight += 1
+        self.sent_at = time.monotonic()
+
+    def release(self):
+        if self.lane is not None:
+            self.lane.inflight -= 1
+            self.lane = None
 
 
 class Pool:
@@ -74,24 +97,27 @@ class Pool:
             self.available.clear()
             self.last_online = time.monotonic()
 
-    def select_lane(self, is_data):
+    def select_lane(self, is_data, pending=None):
         lanes = self.lanes
         start = self.positions[is_data] % len(lanes)
-        index = start
-        lane = lanes[index]
-        least_buffered = lane.buffered
-        for offset in range(1, len(lanes)):
-            if least_buffered < 2 * CHUNK:
-                break
-            candidate_index = (start + offset) % len(lanes)
-            candidate = lanes[candidate_index]
-            buffered = candidate.buffered
-            if buffered < least_buffered:
-                index, lane, least_buffered = candidate_index, candidate, buffered
+        best = None
+        allowance = max(4, SESSION_BUFFER_FRAMES // len(lanes))
+        for offset in range(len(lanes)):
+            index = (start + offset) % len(lanes)
+            lane = lanes[index]
+            buffered = lane.buffered
+            busy = pending is not None and (lane is pending.lane or lane.inflight >= allowance)
+            if buffered < 2 * CHUNK and not busy:
+                self.positions[is_data] = index + 1
+                return lane
+            score = (buffered >= 2 * CHUNK, busy, lane.inflight, buffered)
+            if best is None or score < best[0]:
+                best = score, index, lane
+        _, index, lane = best
         self.positions[is_data] = index + 1
         return lane
 
-    async def send(self, message):
+    async def send(self, message, pending=None):
         while not self.closed:
             if not self.lanes:
                 await asyncio.wait_for(self.available.wait(), SESSION_GRACE)
@@ -99,14 +125,20 @@ class Pool:
                 break
             if not self.lanes:
                 continue
+            if pending is not None and pending.done:
+                return
             is_data = message[0] == DATA
-            lane = self.select_lane(is_data)
+            lane = self.select_lane(is_data, pending)
+            if pending is not None:
+                pending.assign(lane)
             try:
                 await lane.websocket.send(message)
                 if is_data:
                     lane.sent += len(message) - HEADER.size
                 return
             except ConnectionClosed:
+                if pending is not None:
+                    pending.release()
                 self.remove(lane)
         raise ConnectionError("Tunnel closed")
 
@@ -118,6 +150,7 @@ class Stream:
         self.receive_next = 0
         self.send_next = 0
         self.acked = 0
+        self.highest_received = -1
         self.pending = {}
         self.incoming = {}
         self.received = asyncio.Event()
@@ -128,6 +161,7 @@ class Stream:
         self.remote_finished = False
         self.writer = None
         self.task = None
+        self.ack_task = None
 
     async def send(self, kind, sequence=0, payload=b""):
         await self.session.pool.send(frame(kind, self.id, sequence, payload))
@@ -141,19 +175,23 @@ class Stream:
             self.send_next += 1
             kind = DATA if payload else FIN
             message = frame(kind, self.id, sequence, payload)
-            self.pending[sequence] = (message, time.monotonic())
-            if len(self.pending) >= WINDOW:
+            pending = Pending(message, time.monotonic())
+            self.pending[sequence] = pending
+            if self.send_next - self.acked >= self.session.window:
                 self.credit.clear()
-            await self.session.pool.send(message)
+            await self.session.pool.send(message, pending)
             if kind == FIN:
                 return
 
     async def download(self, writer):
         while not self.remote_finished:
             await self.received.wait()
+            if self.session.window > LEGACY_WINDOW:
+                await asyncio.sleep(ACK_DELAY)
             while self.receive_next in self.incoming:
                 kind, payload, reserved = self.incoming.pop(self.receive_next)
                 self.session.reorder_frames -= reserved
+                self.receive_next += 1
                 if kind == FIN:
                     writer.write_eof()
                     await writer.drain()
@@ -161,11 +199,25 @@ class Stream:
                 else:
                     writer.write(payload)
                     await writer.drain()
-                self.receive_next += 1
                 if self.remote_finished:
                     break
             self.received.clear()
-            await self.send(ACK, self.receive_next)
+            await self.send_ack()
+
+    async def send_ack(self):
+        bitmap = 0
+        if self.session.window > LEGACY_WINDOW:
+            for index in self.incoming:
+                bitmap |= 1 << (index - self.receive_next)
+        payload = bitmap.to_bytes((bitmap.bit_length() + 7) // 8, "little")
+        await self.send(ACK, self.receive_next, payload)
+
+    def release_pending(self, index):
+        pending = self.pending.pop(index, None)
+        if pending is not None:
+            pending.done = True
+            pending.release()
+            self.session.send_credit.release()
 
     async def relay(self, reader, writer):
         self.writer = writer
@@ -180,18 +232,27 @@ class Stream:
         if kind == ACK:
             if self.acked < sequence <= self.send_next:
                 for index in range(self.acked, sequence):
-                    if self.pending.pop(index, None) is not None:
-                        self.session.send_credit.release()
+                    self.release_pending(index)
                 self.acked = sequence
                 self.credit.set()
+            if self.session.window > LEGACY_WINDOW and sequence <= self.send_next and 0 < len(data) <= WINDOW // 8:
+                bits = int.from_bytes(data, "little")
+                if bits and sequence + bits.bit_length() <= self.send_next:
+                    self.highest_received = max(self.highest_received, sequence + bits.bit_length() - 1)
+                    while bits:
+                        bit = bits & -bits
+                        self.release_pending(sequence + bit.bit_length() - 1)
+                        bits ^= bit
         elif kind in (DATA, FIN):
-            if not self.remote_finished and self.receive_next <= sequence < self.receive_next + WINDOW:
+            if not self.remote_finished and self.receive_next <= sequence < self.receive_next + self.session.window:
                 reserved = sequence != self.receive_next
                 if sequence not in self.incoming and (
                     not reserved or self.session.reorder_frames < SESSION_BUFFER_FRAMES
                 ):
                     self.incoming[sequence] = (kind, data, reserved)
                     self.session.reorder_frames += reserved
+                    self.received.set()
+                elif sequence in self.incoming:
                     self.received.set()
             elif sequence < self.receive_next:
                 self.session.repeat_ack(self)
@@ -212,6 +273,7 @@ class Session:
         self.gateway = gateway
         self.allow_private = allow_private
         self.background = set()
+        self.window = LEGACY_WINDOW
 
     def start(self, coroutine):
         task = asyncio.create_task(coroutine)
@@ -220,17 +282,19 @@ class Session:
         return task
 
     def repeat_ack(self, stream):
+        if stream.ack_task is not None and not stream.ack_task.done():
+            return
+
         async def reply():
             with contextlib.suppress(ConnectionError, TimeoutError):
-                await stream.send(ACK, stream.receive_next)
-        self.start(reply())
+                await stream.send_ack()
+        stream.ack_task = self.start(reply())
 
     def retire(self, stream):
         self.streams.pop(stream.id, None)
         self.retired[stream.id] = (time.monotonic(), stream.receive_next)
-        for _ in stream.pending:
-            self.send_credit.release()
-        stream.pending.clear()
+        for index in tuple(stream.pending):
+            stream.release_pending(index)
         self.reorder_frames -= sum(reserved for _, _, reserved in stream.incoming.values())
         stream.incoming.clear()
         if stream.writer:
@@ -279,7 +343,7 @@ class Session:
 
     async def maintain(self):
         while True:
-            await asyncio.sleep(RETRY / 2)
+            await asyncio.sleep(GAP_RETRY / 2)
             now = time.monotonic()
             self.retired = {
                 key: value for key, value in self.retired.items() if now - value[0] < 2 * SESSION_GRACE
@@ -292,15 +356,20 @@ class Session:
                 continue
             # Alternate streams while retransmitting so one flow can't take the entire pool.
             for stream in list(self.streams.values()):
-                expired = [
-                    (index, message) for index, (message, sent) in stream.pending.items()
-                    if now - sent >= RETRY
-                ]
-                for index, message in expired[:16]:
-                    if index in stream.pending:
-                        stream.pending[index] = (message, now)
+                expired = []
+                for index, pending in stream.pending.items():
+                    latency = pending.lane.latency if pending.lane else 0
+                    if now - pending.sent_at >= RETRY or (
+                        index < stream.highest_received
+                        and now - pending.sent_at >= max(GAP_RETRY, 3 * latency)
+                    ):
+                        expired.append((index, pending))
+                        if len(expired) >= 16:
+                            break
+                for index, pending in expired:
+                    if index in stream.pending and now - pending.sent_at >= GAP_RETRY:
                         with contextlib.suppress(ConnectionError, TimeoutError):
-                            await self.pool.send(message)
+                            await self.pool.send(pending.message, pending)
 
     def close(self):
         self.pool.closed = True
@@ -403,7 +472,11 @@ async def connect_lane(args, authority, address, instance, session, active, sele
     port = authority.port or 443
     warp_mode = args.aether_mode if getattr(args, "aether_bin", None) else None
     family = ipaddress.ip_address(address).version if warp_mode == "masque" else 0
-    headers = {"Authorization": "Bearer " + args.secret, "X-Bond-Session": instance}
+    headers = {
+        "Authorization": "Bearer " + args.secret,
+        "X-Bond-Session": instance,
+        "X-Bond-Protocol": "2",
+    }
     if family:
         headers["X-Bond-Path-Family"] = str(family)
     async with contextlib.AsyncExitStack() as resources:
@@ -422,7 +495,8 @@ async def connect_lane(args, authority, address, instance, session, active, sele
             max_size=HEADER.size + CHUNK,
             **options,
         ))
-        if await asyncio.wait_for(websocket.recv(), 5) != "ready":
+        ready = await asyncio.wait_for(websocket.recv(), 5)
+        if ready not in ("ready", "ready-v2"):
             return
         pong = await websocket.ping()
         latency = await asyncio.wait_for(pong, 5)
@@ -444,6 +518,7 @@ async def connect_lane(args, authority, address, instance, session, active, sele
             await websocket.send("join")
             if await asyncio.wait_for(websocket.recv(), 5) != "joined":
                 return
+            session.window = WINDOW if ready == "ready-v2" else LEGACY_WINDOW
             lane = Lane(websocket, latency, family=family)
             active[address] = lane
             session.pool.add(lane)
@@ -528,8 +603,9 @@ async def gateway(args):
             return
         family_headers = headers.get_all("X-Bond-Path-Family")
         family = int(family_headers[0]) if family_headers in (["4"], ["6"]) else 0
+        upgraded = headers.get_all("X-Bond-Protocol") == ["2"]
         try:
-            await websocket.send("ready")
+            await websocket.send("ready-v2" if upgraded else "ready")
             if await asyncio.wait_for(websocket.recv(), 10) != "join":
                 return
         except (TimeoutError, ConnectionClosed):
@@ -544,6 +620,7 @@ async def gateway(args):
         if len(session.pool.lanes) >= args.max_paths:
             await websocket.close(code=1013)
             return
+        session.window = WINDOW if upgraded else LEGACY_WINDOW
         lane = Lane(websocket, 0, family=family)
         session.pool.add(lane)
         try:
