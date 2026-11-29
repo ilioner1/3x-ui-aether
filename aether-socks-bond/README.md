@@ -14,15 +14,11 @@ directory:
     bond_update=$(mktemp -d) &&
     curl -fsSL --retry 3 https://raw.githubusercontent.com/ilioner1/3x-ui-aether/aether-socks-bond/downloads/aether-socks-bond.zip -o "$bond_update/bond.zip" &&
     unzip -q "$bond_update/bond.zip" -d "$bond_update" &&
-    cd "$bond_update/aether-socks-bond"
+    cd "$bond_update/aether-socks-bond" &&
+    sudo bash bond-panel.sh
 
-Run the updater first on the existing gateway and then on the existing MASQUE
-client. Replace the example service names with the names on your hosts.
-Legacy services without a name suffix use aether-bond-gateway.service or
-aether-bond-client.service.
-
-    sudo python3 update-bond.py aether-bond-gateway-babat.service
-    sudo python3 update-bond.py aether-bond-client-babat.service
+In the menu, select **10** and choose the existing gateway on the foreign host.
+Then repeat on the Iran host and choose the existing MASQUE client.
 
 The updater uses the existing systemd unit, ports, and credentials. It preserves
 custom peer entries and creates a backup before writing installed files.
