@@ -17,51 +17,38 @@ The installer prompts for a shared token on first setup and retains it on update
 
 Run `sudo bash bond-panel.sh` from the extracted directory on either host.
 
-### Add a Cloudflare CDN path alongside MASQUE
+### Add VLESS alongside MASQUE
 
-Use an orange-cloud hostname with WebSockets enabled. On the gateway select
-menu option 12 and enter the hostname, the local paths of its PEM certificate
-and private key, and an unused Cloudflare HTTPS port (8443 by default). The
-gateway listens on the second port using its own TLS certificate, with the
-same token and sessions as the original listener. Keep the existing MASQUE
-port and certificate. Set the Cloudflare hostname to Full (strict) and allow
-the selected CDN port at the origin. A Cloudflare Origin CA certificate is
-sufficient. Option 12 stages the settings and option 10 applies them.
+Use a working VLESS WebSocket + TLS profile on a Cloudflare-proxied hostname.
+The Xray exit must be able to connect by TCP to the existing Bond gateway
+address and port. The gateway can be on the same host as the VLESS exit. Xray
+must be available on the Iran server; the menu looks for an existing Xray,
+including the usual X-UI installation.
 
-Option 13 automates certificate issuance and activation on Debian/Ubuntu.
-It reuses a valid managed certificate or installs Certbot as needed. Enter
-the proxied hostname. With TCP 80 free and HTTP-01 reachable, it can issue
-the certificate using only the hostname. If HTTP validation is unavailable,
-it prompts for an optional zone-scoped Cloudflare DNS token and uses DNS-01
-without interrupting anything on port 80. The menu applies the listener and
-prints the client WSS URL. The Certbot renewal hook restarts only the active
-gateway that uses the renewed certificate.
+On the Iran server, select menu option 11 and paste the VLESS link into the
+hidden prompt. Option 12 optionally accepts up to 32 Cloudflare IPv4/IPv6
+addresses for that profile. Otherwise the client uses the published Cloudflare
+addresses returned for the address in the link. The selected address changes
+per path while TLS SNI, WebSocket host and path come from the profile.
 
-Use menu option 11 on the gateway and client, entering the same total path
-ceiling. On the client provide `wss://tun.example.com:8443/bond`. Apply option
-10 on the gateway first and the client second. To change the CDN hostname,
-repeat options 11 and 10 on the client. The MASQUE gateway and local SOCKS
-port are kept. Hybrid discovery refreshes A and AAAA records and accepts
-only published Cloudflare addresses. It probes one CDN candidate per second,
-permits four pending CDN checks and reserves at most 16 of the 700 available
-path slots for CDN. Actual online path count depends on eligible addresses.
-The client logs `transport=CDN/wss` and `transport=WARP/masque` when paths connect.
+Apply option 10 on the client. It restarts the selected service. Inspect
+option 3 for `transport=V2Ray` and `transport=WARP/masque`. Only authenticated
+paths into the same Bond gateway can carry traffic. At most 16 paths are
+reserved for V2Ray. Discovery checks one candidate per second, with up to
+four pending checks, and retires disconnected paths. Enter `off` in option 11
+and apply option 10 to return to MASQUE only.
 
-On either CDN client, option 14 overrides DNS discovery. Enter `auto` to
-generate 32 candidates across Cloudflare's published IPv4 ranges, including
-`172.67.193.59` and `104.18.37.228`. A published range does not mean every IP
-in it accepts connections for the configured hostname. Only paths that
-complete the authenticated Bond handshake can carry traffic. Enter up to 32
-IPv4/IPv6 addresses to manage the list yourself or enter `dns` to restore DNS
-discovery. With a list configured, the client uses the listed addresses and
-keeps the WSS hostname for TLS verification and Cloudflare routing. The CDN
-client reads the list on its next discovery pass and leaves MASQUE peers alone.
+The former native CDN listener and CDN-only installation mode are retired.
+On an existing gateway, option 10 removes the native CDN listener and its
+restart hook for this instance and applies the startup latency change to
+downloads. The existing Bond port and TLS credentials still serve both
+MASQUE and the VLESS-backed paths. Migrate CDN-only clients before updating.
 
-For a separate SOCKS listener using Cloudflare CDN alone, select menu options
-4 and then 3, choose an unused client name and port, and enter the same WSS
-URL and gateway pairing token. This mode uses the hostname's normal public
-TLS certificate and does not start Aether. In either CDN mode, multiple
-connections require multiple working CDN addresses from DNS or option 14.
+Bond keeps negotiated paths open even while idle. The client sends one
+WebSocket ping per idle path interval (45 seconds), and the gateway replies.
+There are no synthetic bulk transfers. Carrier keepalives and reconnections
+also contribute to idle network usage. The first frames of each new stream
+favor an already-open low-RTT path before normal multi-path scheduling.
 
 The menu lists existing services and provides status, recent logs, install,
 destination change, gateway pairing token, restart and removal. The original
@@ -245,11 +232,6 @@ For an existing Nginx HTTPS virtual host, the location is:
         proxy_buffering off;
     }
 
-If using Cloudflare's proxy for your domain, point the DNS record at your own
-gateway and use Full (strict) with a valid origin certificate. Keep WebSockets
-enabled. Verify the upgrade from the Iran host before putting traffic on it.
-Use the hostname rather than a bare CDN IP in the WebSocket URL.
-
 For direct TLS instead of a reverse proxy, run with permissions to bind 443
 and read the certificate and key:
 
@@ -289,10 +271,8 @@ The expected result is the public egress IP of the foreign gateway.
 
 ## Limits
 
-- This is a standalone WSS gateway. It uses a `wss://` service URL rather than
-  the existing Aether Cloudflare WARP/MASQUE peer format.
-- Generic Cloudflare ranges are not bundled. An IP's presence in a published
-  CDN range does not establish forwarding to your service.
+- Both transports carry the same authenticated Bond protocol to the gateway.
+  Eligibility still requires an authenticated round trip for each address.
 - SOCKS5 CONNECT carries TCP. UDP ASSOCIATE is unsupported.
 - Data frames rotate through the live paths; streams share a bounded send
   window. The process does not have X-UI account IDs to enforce per-user rates.

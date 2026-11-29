@@ -8,7 +8,6 @@ usage() {
     echo "       sudo bash install-service.sh gateway --behind-proxy"
     echo "       sudo bash install-service.sh pairing-token [NAME]"
     echo "       sudo bash install-service.sh pair [GATEWAY_IP]"
-    echo "       sudo bash install-service.sh pair-cdn WSS_URL"
     echo "       sudo bash install-service.sh client WSS_URL [CA_FILE|-] [ENDPOINTS_FILE]"
     echo "       sudo bash install-service.sh client-masque WSS_URL CA_FILE|- [PEER_FILE]"
     echo "       sudo bash install-service.sh client-wireguard WSS_URL CA_FILE|- [PEER_FILE]"
@@ -64,7 +63,7 @@ print("bond1." + base64.urlsafe_b64encode(json.dumps(payload).encode("ascii")).d
 PY
     exit
 fi
-if [[ ( $role == pair && $# -le 2 ) || ( $role == pair-cdn && $# -eq 2 ) ]]; then
+if [[ $role == pair && $# -le 2 ]]; then
     pairing_dir=$(mktemp -d)
     trap 'rm -rf -- "$pairing_dir"' EXIT
     if [[ -n ${BOND_PAIRING_TOKEN_FILE:-} ]]; then
@@ -80,7 +79,6 @@ import json
 import re
 import sys
 from pathlib import Path
-from urllib.parse import urlsplit
 
 try:
     directory = Path(sys.argv[2])
@@ -89,26 +87,9 @@ try:
         raise ValueError
     data = token[6:]
     payload = json.loads(base64.b64decode(data + "=" * (-len(data) % 4), altchars=b"-_", validate=True))
-    if sys.argv[3] == "pair-cdn":
-        url = urlsplit(sys.argv[1])
-        if (
-            url.scheme != "wss" or not url.hostname or "." not in url.hostname
-            or not re.fullmatch(r"[A-Za-z0-9.-]+", url.hostname)
-            or url.username or url.password or (url.port or 443) not in {443, 2053, 2083, 2087, 2096, 8443}
-            or url.path != "/bond" or url.query or url.fragment
-        ):
-            raise ValueError
-        try:
-            ipaddress.ip_address(url.hostname)
-        except ValueError:
-            pass
-        else:
-            raise ValueError
-        address = None
-    else:
-        address = ipaddress.ip_address(sys.argv[1] or payload["host"])
-        if "%" in str(address):
-            raise ValueError
+    address = ipaddress.ip_address(sys.argv[1] or payload["host"])
+    if "%" in str(address):
+        raise ValueError
     secret, certificate = payload["token"], payload["certificate"]
     port = payload.get("port", 443)
     if type(port) is not int or not 1 <= port <= 65535:
@@ -121,21 +102,14 @@ try:
     (directory / "ca.pem").write_text(certificate, encoding="ascii")
 except (ValueError, AttributeError, KeyError, TypeError):
     sys.exit("Invalid gateway IP or pairing token. Older tokens require the gateway IP.")
-if address is None:
-    print("-", url.geturl())
-else:
-    host = f"[{address}]" if address.version == 6 else str(address)
-    url = f"wss://{host}:{port}/bond" if port != 443 else f"wss://{host}/bond"
-    print(address, url)
-' "${2:-}" "$pairing_dir" "$role"); then
+host = f"[{address}]" if address.version == 6 else str(address)
+url = f"wss://{host}:{port}/bond" if port != 443 else f"wss://{host}/bond"
+print(address, url)
+' "${2:-}" "$pairing_dir"); then
         exit 2
     fi
     unset pairing_token
     read -r gateway_ip gateway_url <<< "$gateway_pair"
-    if [[ $role == pair-cdn ]]; then
-        BOND_TOKEN_FILE="$pairing_dir/token" bash "$source_dir/install-service.sh" client-cdn "$gateway_url"
-        exit
-    fi
     openssl verify -partial_chain -trusted "$pairing_dir/ca.pem" \
         -verify_ip "$gateway_ip" "$pairing_dir/ca.pem" >/dev/null
     BOND_TOKEN_FILE="$pairing_dir/token" bash "$source_dir/install-service.sh" \
@@ -190,8 +164,7 @@ case "$role" in
             exit 2
         fi
         ;;
-    client|client-masque|client-wireguard|client-cdn)
-        original_role=$role
+    client|client-masque|client-wireguard)
         case "$role" in
             client-masque) warp_mode=masque ;;
             client-wireguard) warp_mode=wireguard ;;
@@ -203,9 +176,6 @@ case "$role" in
         fi
         listen_port=${listen_override:-1080}
         args="client --url $2 --socks-port $listen_port --max-paths 500"
-        if [[ $original_role == client-cdn ]]; then
-            args="client --url $2 --socks-port $listen_port --max-paths 16 --probe-rate 1 --cdn-only"
-        fi
         if [[ -n ${3:-} && $3 != - ]]; then
             openssl x509 -in "$3" -noout
             ca=$3
@@ -287,7 +257,7 @@ elif [[ -n $endpoints ]]; then
     install -m 0644 "$endpoints" "$service_dir/endpoints.txt"
     args+=" --endpoints $service_dir/endpoints.txt --probe-rate 50"
 fi
-install -m 0644 "$source_dir/bond.py" "$source_dir/aether_transport.py" "$source_dir/requirements.txt" "$service_dir/"
+install -m 0644 "$source_dir/bond.py" "$source_dir/aether_transport.py" "$source_dir/v2ray_transport.py" "$source_dir/requirements.txt" "$service_dir/"
 (
     umask 022
     python3 -m venv "$service_dir/.venv"

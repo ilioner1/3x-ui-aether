@@ -6,7 +6,6 @@ import hmac
 import ipaddress
 import json
 import os
-import random
 import socket
 import ssl
 import struct
@@ -22,6 +21,7 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
 from aether_transport import lane_dial_options
+from v2ray_transport import edge_candidates, parse_link, v2ray_socket
 
 OPEN, OK, FAIL, DATA, FIN, ACK, RESET = range(7)
 HEADER = struct.Struct("!B16sI")
@@ -34,17 +34,9 @@ MAX_SOCKS_CONNECTIONS = MAX_STREAMS + 64
 MAX_PENDING_PATHS = 32
 SESSION_GRACE = 45
 HYBRID_PATH_LIMIT = 700
-CDN_PATH_LIMIT = 16
-CDN_EDGE_LIST_LIMIT = 32
-CDN_HTTPS_PORTS = {443, 2053, 2083, 2087, 2096, 8443}
-CLOUDFLARE_EDGE_NETWORKS = tuple(map(ipaddress.ip_network, (
-    "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "104.16.0.0/13",
-    "104.24.0.0/14", "108.162.192.0/18", "131.0.72.0/22", "141.101.64.0/18",
-    "162.158.0.0/15", "172.64.0.0/13", "173.245.48.0/20", "188.114.96.0/20",
-    "190.93.240.0/20", "197.234.240.0/22", "198.41.128.0/17",
-    "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32",
-    "2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32",
-)))
+V2RAY_PATH_LIMIT = 16
+KEEPALIVE_INTERVAL = 45
+STARTUP_FRAMES = 8
 
 
 def frame(kind, stream_id, sequence=0, payload=b""):
@@ -103,7 +95,13 @@ class Pool:
                 index, lane, least_buffered = candidate_index, candidate, buffered
         return lane, index, least_buffered
 
-    def select_lane(self, is_data):
+    def select_lane(self, is_data, startup=False):
+        if startup:
+            return min(self.lanes, key=lambda lane: (
+                lane.buffered >= 2 * CHUNK,
+                getattr(lane.websocket, "latency", 0) or lane.latency or float("inf"),
+                lane.buffered,
+            ))
         if is_data and self.families[4] and self.families[6]:
             family = self.next_family
             lane, index, buffered = self.choose_lane(self.families[family], family)
@@ -128,7 +126,8 @@ class Pool:
             if not self.lanes:
                 continue
             is_data = message[0] == DATA
-            lane = self.select_lane(is_data)
+            startup = is_data and HEADER.unpack_from(message)[2] < STARTUP_FRAMES
+            lane = self.select_lane(is_data, startup=startup)
             try:
                 await lane.websocket.send(message)
                 if is_data:
@@ -430,13 +429,17 @@ def load_endpoints(filename):
 async def connect_lane(args, authority, address, instance, session, active, selection, tls_context):
     port = authority.port or 443
     warp_mode = args.aether_mode if getattr(args, "aether_bin", None) else None
-    cdn = getattr(args, "cdn", False)
-    family = ipaddress.ip_address(address).version if warp_mode == "masque" or cdn else 0
+    v2ray = getattr(args, "v2ray", None)
+    family = ipaddress.ip_address(address).version if warp_mode == "masque" or v2ray else 0
     headers = {"Authorization": "Bearer " + args.secret, "X-Bond-Session": instance}
     if family:
         headers["X-Bond-Path-Family"] = str(family)
     async with contextlib.AsyncExitStack() as resources:
-        options = await resources.enter_async_context(lane_dial_options(args, address, authority.hostname, port))
+        if v2ray:
+            sock = await resources.enter_async_context(v2ray_socket(args, address, authority.hostname, port))
+            options = {"sock": sock}
+        else:
+            options = await resources.enter_async_context(lane_dial_options(args, address, authority.hostname, port))
         websocket = await resources.enter_async_context(connect(
             args.url,
             additional_headers=headers,
@@ -444,8 +447,8 @@ async def connect_lane(args, authority, address, instance, session, active, sele
             ssl=tls_context,
             proxy=None,
             open_timeout=6,
-            ping_interval=10,
-            ping_timeout=6,
+            ping_interval=KEEPALIVE_INTERVAL,
+            ping_timeout=15,
             close_timeout=1,
             compression=None,
             max_size=HEADER.size + CHUNK,
@@ -476,7 +479,7 @@ async def connect_lane(args, authority, address, instance, session, active, sele
             lane = Lane(websocket, latency, family=family)
             active[address] = lane
             session.pool.add(lane)
-        transport = "CDN/wss" if cdn else f"WARP/{warp_mode}" if warp_mode else "direct"
+        transport = "V2Ray" if v2ray else f"WARP/{warp_mode}" if warp_mode else "direct"
         def path_counts():
             counts = f"active={len(active)}"
             if family:
@@ -494,39 +497,6 @@ async def connect_lane(args, authority, address, instance, session, active, sele
             print(f"Path offline {address} {path_counts()}", flush=True)
 
 
-def is_cloudflare_edge(address):
-    peer = ipaddress.ip_address(address)
-    return any(peer in network for network in CLOUDFLARE_EDGE_NETWORKS)
-
-
-def cloudflare_edges(resolved):
-    addresses = dict.fromkeys(item[4][0] for item in resolved)
-    return [address for address in addresses if is_cloudflare_edge(address)]
-
-
-def custom_cdn_edges(addresses):
-    peers = list(dict.fromkeys(str(ipaddress.ip_address(address)) for address in addresses))
-    if not peers or len(peers) > CDN_EDGE_LIST_LIMIT:
-        raise ValueError(f"Enter between 1 and {CDN_EDGE_LIST_LIMIT} unique CDN IPs.")
-    if any(not is_cloudflare_edge(peer) for peer in peers):
-        raise ValueError("Use only Cloudflare addresses from its published network ranges.")
-    return peers
-
-
-def sample_cdn_edges():
-    rng = random.SystemRandom()
-    networks = [network for network in CLOUDFLARE_EDGE_NETWORKS if network.version == 4]
-    peers = {"172.67.193.59": None, "104.18.37.228": None}
-    while len(peers) < CDN_EDGE_LIST_LIMIT:
-        rng.shuffle(networks)
-        for network in networks:
-            offset = rng.randrange(1, network.num_addresses - 1)
-            peers[str(network.network_address + offset)] = None
-            if len(peers) == CDN_EDGE_LIST_LIMIT:
-                break
-    return list(peers)
-
-
 async def discovery(args, authority, session, instance=None):
     instance = instance or uuid.uuid4().hex
     active = {}
@@ -540,20 +510,8 @@ async def discovery(args, authority, session, instance=None):
                 ipv4 = [address for address in addresses if ":" not in address]
                 ipv6 = [address for address in addresses if ":" in address]
                 addresses = [address for pair in zip_longest(ipv4, ipv6) for address in pair if address]
-            if getattr(args, "cdn", False):
-                edge_file = Path(__file__).with_name("cdn-edges.txt")
-                try:
-                    addresses = custom_cdn_edges(
-                        line.partition("#")[0].strip() for line in edge_file.read_text(encoding="ascii").splitlines()
-                        if line.partition("#")[0].strip()
-                    )
-                except FileNotFoundError:
-                    resolved = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(
-                        authority.hostname, authority.port or 443, type=socket.SOCK_STREAM
-                    ), timeout=5)
-                    addresses = cloudflare_edges(resolved)
-                    if not addresses:
-                        raise ValueError("CDN hostname did not resolve to a published Cloudflare edge")
+            if getattr(args, "v2ray", None):
+                addresses = await edge_candidates(args.v2ray, Path(__file__).with_name("v2ray-edges.txt"))
             elif not addresses:
                 if getattr(args, "aether_bin", None):
                     raise ValueError("WARP mode requires a non-empty list of Cloudflare peers")
@@ -579,13 +537,19 @@ async def discovery(args, authority, session, instance=None):
                     reason = str(error) or type(error).__name__
                     print(f"Path check failed {finished}: {reason}", flush=True)
             pending_count = len(probes.keys() - active.keys())
-            limit = 4 if getattr(args, "cdn", False) else MAX_PENDING_PATHS
+            limit = 4 if getattr(args, "v2ray", None) else MAX_PENDING_PATHS
             if address not in probes and pending_count < limit:
                 probes[address] = session.start(
                     connect_lane(args, authority, address, instance, session, active, selection, tls_context)
                 )
             await asyncio.sleep(1 / args.probe_rate)
         await asyncio.sleep(5)
+
+
+async def measure_lane(lane):
+    with contextlib.suppress(ConnectionClosed, TimeoutError):
+        pong = await lane.websocket.ping()
+        lane.latency = await asyncio.wait_for(pong, 15)
 
 
 async def gateway(args):
@@ -625,7 +589,12 @@ async def gateway(args):
         session.pool.add(lane)
         try:
             await websocket.send("joined")
-            await session.receive(websocket)
+            measurement = asyncio.create_task(measure_lane(lane))
+            try:
+                await session.receive(websocket)
+            finally:
+                measurement.cancel()
+                await asyncio.gather(measurement, return_exceptions=True)
         except ConnectionClosed:
             pass
         finally:
@@ -640,24 +609,13 @@ async def gateway(args):
         raise SystemExit("Provide both TLS files or bind to 127.0.0.1 behind a TLS reverse proxy.")
 
     server_options = dict(
-        compression=None, max_size=HEADER.size + CHUNK, ping_interval=10, ping_timeout=6,
+        compression=None, max_size=HEADER.size + CHUNK, ping_interval=None,
     )
     async with contextlib.AsyncExitStack() as listeners:
         await listeners.enter_async_context(serve(
             handler, args.bind, args.port, ssl=tls, **server_options,
         ))
         print(f"Gateway listening on {args.bind}:{args.port}", flush=True)
-        if getattr(args, "cdn_port", None):
-            try:
-                cdn_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-                cdn_tls.minimum_version = ssl.TLSVersion.TLSv1_2
-                cdn_tls.load_cert_chain(args.cdn_cert, args.cdn_key)
-                await listeners.enter_async_context(serve(
-                    handler, "0.0.0.0", args.cdn_port, ssl=cdn_tls, **server_options,
-                ))
-                print(f"CDN TLS listening on 0.0.0.0:{args.cdn_port}", flush=True)
-            except (OSError, ValueError) as error:
-                print(f"CDN TLS listener unavailable: {error}", flush=True)
         while True:
             await asyncio.sleep(5)
             for identifier, session in list(sessions.items()):
@@ -677,12 +635,7 @@ async def client(args):
         if args.aether_port is None:
             args.aether_port = 2408 if args.aether_mode == "wireguard" else 443
     if getattr(args, "cdn_only", False):
-        if args.aether_bin or not valid_cdn_url(authority):
-            raise SystemExit("CDN-only requires a Cloudflare WSS hostname.")
-        args.cdn = True
-        args.endpoints = None
-        args.max_paths = min(args.max_paths, CDN_PATH_LIMIT)
-        args.probe_rate = 1
+        raise SystemExit("The legacy CDN-only client is retired. Install a MASQUE client.")
     session = Session()
     connections = set()
 
@@ -694,22 +647,17 @@ async def client(args):
         connections.add(task)
         task.add_done_callback(connections.discard)
 
-    if getattr(args, "cdn_url", None):
-        cdn_authority = urlsplit(args.cdn_url)
-        cdn_paths = min(CDN_PATH_LIMIT, args.max_paths - 1)
-        cdn_args = argparse.Namespace(
-            **(vars(args) | {
-                "cdn": True, "url": args.cdn_url, "aether_bin": None,
-                "endpoints": None, "ca_file": None, "probe_rate": 1,
-                "max_paths": cdn_paths,
-            })
-        )
-        args.max_paths -= cdn_paths
-        instance = uuid.uuid4().hex
-        session.start(discovery(args, authority, session, instance))
-        session.start(discovery(cdn_args, cdn_authority, session, instance))
-    else:
-        session.start(discovery(args, authority, session))
+    instance = uuid.uuid4().hex
+    if getattr(args, "v2ray", None):
+        extra_paths = min(V2RAY_PATH_LIMIT, args.max_paths - 1)
+        extra = argparse.Namespace(**(vars(args) | {
+            "aether_bin": None, "endpoints": None, "probe_rate": 1,
+            "max_paths": extra_paths,
+        }))
+        args.max_paths -= extra_paths
+        args.v2ray = None
+        session.start(discovery(extra, authority, session, instance))
+    session.start(discovery(args, authority, session, instance))
     session.start(session.maintain())
     try:
         async with await asyncio.start_server(
@@ -721,36 +669,33 @@ async def client(args):
         session.close()
 
 
-def valid_cdn_url(url):
-    if (
-        url.scheme != "wss" or not url.hostname or "." not in url.hostname
-        or url.username or url.password or (url.port or 443) not in CDN_HTTPS_PORTS
-        or url.path != "/bond" or url.query or url.fragment
-    ):
-        return False
-    try:
-        ipaddress.ip_address(url.hostname)
-    except ValueError:
-        return True
-    return False
-
-
 def hybrid_settings(filename, args):
-    try:
-        settings = json.loads(filename.read_text(encoding="utf-8"))
-    except FileNotFoundError:
+    if args.mode == "gateway":
+        try:
+            settings = json.loads(filename.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        limit = settings.get("path_limit", args.max_paths)
+        if type(limit) is not int or not 2 <= limit <= HYBRID_PATH_LIMIT:
+            raise ValueError("Path limit must be between 2 and 700")
+        args.max_paths = limit
         return
-    if not isinstance(settings, dict):
-        raise ValueError("Invalid hybrid settings")
-    path_limit = settings.get("path_limit", HYBRID_PATH_LIMIT)
-    if type(path_limit) is not int or not 2 <= path_limit <= HYBRID_PATH_LIMIT:
-        raise ValueError("Hybrid path limit must be between 2 and 700")
-    if args.mode == "client":
-        url = urlsplit(settings.get("cdn_url", ""))
-        if not valid_cdn_url(url) or not args.aether_bin or args.aether_mode != "masque":
-            raise ValueError("Hybrid client requires WARP/MASQUE and a Cloudflare WSS hostname")
-        args.cdn_url = url.geturl()
-    args.max_paths = path_limit
+    credential_dir = os.environ.get("CREDENTIALS_DIRECTORY")
+    if not credential_dir:
+        return
+    path = Path(credential_dir) / "v2ray-profile"
+    if not path.is_file():
+        return
+    try:
+        if not args.aether_bin or args.aether_mode != "masque" or args.max_paths < 2:
+            raise ValueError("V2Ray requires a MASQUE client with at least two path slots")
+        binary = filename.with_name("xray")
+        if not os.access(binary, os.X_OK):
+            raise ValueError("The local Xray executable is missing")
+        args.v2ray = parse_link(path.read_text(encoding="utf-8").strip())
+        args.v2ray_binary = str(binary)
+    except (OSError, ValueError) as error:
+        print(f"V2Ray configuration unavailable; keeping MASQUE: {error}", flush=True)
 
 
 def main():
@@ -782,19 +727,6 @@ def main():
         hybrid_settings(Path(__file__).with_name("hybrid.json"), args)
     except (OSError, ValueError, TypeError) as error:
         raise SystemExit(f"Hybrid configuration error: {error}") from error
-    if args.mode == "gateway":
-        cdn_port_file = Path(__file__).with_name("cdn-port")
-        if cdn_port_file.exists():
-            try:
-                port = int(cdn_port_file.read_text(encoding="ascii"))
-                credentials = Path(os.environ["CREDENTIALS_DIRECTORY"])
-                if port not in CDN_HTTPS_PORTS or port == args.port:
-                    raise ValueError("Choose a supported CDN HTTPS port separate from the gateway port.")
-                args.cdn_port = port
-                args.cdn_cert = credentials / "cdn-cert"
-                args.cdn_key = credentials / "cdn-key"
-            except (OSError, KeyError, ValueError) as error:
-                print(f"CDN TLS listener configuration unavailable: {error}", flush=True)
     args.secret = token()
     with contextlib.suppress(KeyboardInterrupt):
         asyncio.run(gateway(args) if args.mode == "gateway" else client(args))

@@ -1,7 +1,6 @@
 import argparse
 import asyncio
 import contextlib
-import ipaddress
 import datetime
 import json
 import os
@@ -19,6 +18,10 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
 import bond
+from v2ray_transport import parse_link, validate_edges, xray_config
+
+
+PROFILE = "vless://11111111-2222-4333-8444-555555555555@edge.example:2053?security=tls&type=ws&sni=tls.example&host=web.example&path=%2Fstream"
 
 
 def certificates(path):
@@ -68,26 +71,28 @@ async def verify_500_paths():
             self.frames.append(message)
 
     session = bond.Session()
+    session.pool.positions[True] = 0
     lanes = [bond.Lane(RecordingSocket(), 0.01) for _ in range(500)]
     for lane in lanes:
         session.pool.add(lane)
     stream = bond.Stream(session, bytes(16))
     reader = asyncio.StreamReader()
-    reader.feed_data(b"x" * bond.CHUNK * len(lanes))
+    lanes[0].latency = 0.001
+    reader.feed_data(b"x" * bond.CHUNK * (len(lanes) + bond.STARTUP_FRAMES))
     reader.feed_eof()
     await asyncio.wait_for(stream.upload(reader), 5)
-    for sequence, lane in enumerate(lanes):
-        first = lane.websocket.frames[0]
-        assert bond.HEADER.unpack_from(first) == (bond.DATA, stream.id, sequence)
-        assert lane.sent == bond.CHUNK
-    assert len(stream.pending) == 501
-    stream.accept(bond.ACK, 501, b"")
+    first_frames = lanes[0].websocket.frames[:bond.STARTUP_FRAMES]
+    assert [bond.HEADER.unpack_from(message)[2] for message in first_frames] == list(range(bond.STARTUP_FRAMES))
+    assert all(lane.sent >= bond.CHUNK for lane in lanes)
+    frames_sent = 501 + bond.STARTUP_FRAMES
+    assert len(stream.pending) == frames_sent
+    stream.accept(bond.ACK, frames_sent, b"")
     assert not stream.pending
 
     lanes[0].websocket.buffered = 2 * bond.CHUNK
     session.pool.positions[True] = 0
-    await stream.send(bond.DATA, 501, b"ready")
-    assert lanes[0].sent == bond.CHUNK
+    await stream.send(bond.DATA, frames_sent, b"ready")
+    assert lanes[0].sent == (bond.STARTUP_FRAMES + 1) * bond.CHUNK
     assert lanes[1].sent == bond.CHUNK + len(b"ready")
     print("PASS: one upload carried data across all 500 simulated paths")
 
@@ -96,20 +101,20 @@ async def verify_500_paths():
     ipv6 = bond.Lane(RecordingSocket(), 0.01, family=6)
     for lane in [*ipv4, ipv6]:
         dual_stack.add(lane)
-    for sequence in range(6):
+    for sequence in range(bond.STARTUP_FRAMES, bond.STARTUP_FRAMES + 6):
         await dual_stack.send(bond.frame(bond.DATA, stream.id, sequence, b"x"))
     assert [lane.sent for lane in ipv4] == [1, 1, 1]
     assert ipv6.sent == 3
     ipv6.websocket.buffered = 2 * bond.CHUNK
-    for sequence in range(6, 10):
+    for sequence in range(bond.STARTUP_FRAMES + 6, bond.STARTUP_FRAMES + 10):
         await dual_stack.send(bond.frame(bond.DATA, stream.id, sequence, b"x"))
     assert sum(lane.sent for lane in ipv4) == 7
     assert ipv6.sent == 3
     ipv6.websocket.buffered = 0
-    await dual_stack.send(bond.frame(bond.DATA, stream.id, 10, b"x"))
+    await dual_stack.send(bond.frame(bond.DATA, stream.id, bond.STARTUP_FRAMES + 10, b"x"))
     assert ipv6.sent == 4
     dual_stack.remove(ipv6)
-    await dual_stack.send(bond.frame(bond.DATA, stream.id, 11, b"x"))
+    await dual_stack.send(bond.frame(bond.DATA, stream.id, bond.STARTUP_FRAMES + 11, b"x"))
     assert sum(lane.sent for lane in ipv4) == 8
     print("PASS: MASQUE data alternates IP families and skips a backed-up family")
 
@@ -150,27 +155,20 @@ async def verify_socks_connection_limit():
 
 
 async def verify_hybrid():
-    sample = lambda address: (None, None, None, None, (address, 443))
-    assert bond.cloudflare_edges(map(sample, (
-        "188.114.96.3", "188.114.96.3", "2606:4700::1", "213.189.26.86"
-    ))) == ["188.114.96.3", "2606:4700::1"]
-    assert bond.custom_cdn_edges([
-        "172.67.193.59", "104.18.37.228", "172.67.193.59"
-    ]) == ["172.67.193.59", "104.18.37.228"]
-    automatic = bond.sample_cdn_edges()
-    assert len(automatic) == bond.CDN_EDGE_LIST_LIMIT
-    assert bond.custom_cdn_edges(automatic) == automatic
-    assert {"172.67.193.59", "104.18.37.228"} <= set(automatic)
-    assert all(
-        any(ipaddress.ip_address(peer) in network for peer in automatic)
-        for network in bond.CLOUDFLARE_EDGE_NETWORKS if network.version == 4
-    )
-    try:
-        bond.custom_cdn_edges(["213.189.26.86"])
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("Direct origin appeared in the custom CDN list")
+    profile = parse_link(PROFILE)
+    config = xray_config(profile, "104.18.37.228", 1089)["outbounds"][0]
+    assert config["settings"]["vnext"][0]["address"] == "104.18.37.228"
+    assert config["streamSettings"]["tlsSettings"]["serverName"] == "tls.example"
+    assert config["streamSettings"]["wsSettings"] == {"host": "web.example", "path": "/stream"}
+    assert validate_edges(["104.18.37.228", "2606:4700::1", "104.18.37.228"]) == ["104.18.37.228", "2606:4700::1"]
+    for validate, value in ((validate_edges, ["127.0.0.1"]), (parse_link, PROFILE.replace("type=ws", "type=grpc")),
+                            (parse_link, PROFILE + "&allowInsecure=1")):
+        try:
+            validate(value)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid V2Ray settings were accepted")
     with tempfile.TemporaryDirectory() as temporary:
         binary = Path(temporary) / "aether"
         binary.touch()
@@ -183,55 +181,66 @@ async def verify_hybrid():
             aether_bin=str(binary), aether_mode="masque", aether_state=temporary,
             aether_port=None, endpoints="peers.txt", socks_port=0,
         )
-        bond.hybrid_settings(settings, args)
+        with patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": temporary}):
+            bond.hybrid_settings(settings, args)
+            assert not hasattr(args, "v2ray")
+            (Path(temporary) / "v2ray-profile").write_text(PROFILE, encoding="utf-8")
+            with patch.object(bond.os, "access", return_value=True):
+                bond.hybrid_settings(settings, args)
         with patch.object(bond.os, "access", return_value=True), patch.object(
             bond, "discovery", return_value=None
         ) as discover:
             task = asyncio.create_task(bond.client(args))
             try:
                 await wait_for(lambda: discover.await_count == 2)
-                masque, cdn = (call.args for call in discover.await_args_list)
-                assert masque[2] is cdn[2] and masque[3] == cdn[3]
-                assert masque[0].aether_bin and cdn[0].aether_bin is None
-                assert cdn[0].max_paths == 16 and masque[0].max_paths + cdn[0].max_paths == 700
-                assert cdn[1].hostname == "tun.example.com"
+                v2ray, masque = (call.args for call in discover.await_args_list)
+                assert masque[2] is v2ray[2] and masque[3] == v2ray[3]
+                assert masque[0].aether_bin and v2ray[0].aether_bin is None
+                assert v2ray[0].v2ray == profile and masque[0].v2ray is None
+                assert v2ray[0].max_paths == 16 and masque[0].max_paths + v2ray[0].max_paths == 500
+                assert v2ray[1] == masque[1]
             finally:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
-    print("PASS: hybrid paths share a Bond session and reject non-Cloudflare DNS answers")
+    print("PASS: V2Ray and MASQUE use one authenticated gateway and one session")
 
 
 async def verify():
     with tempfile.TemporaryDirectory() as temp:
         directory = Path(temp)
         cert, key = certificates(directory)
-        cdn_directory = directory / "cdn"
-        cdn_directory.mkdir()
-        cdn_cert, cdn_key = certificates(cdn_directory)
         endpoints = directory / "peers.txt"
         endpoints.write_text("127.0.0.1\n127.0.0.2\n127.0.0.2\n", encoding="utf-8")
         assert bond.load_endpoints(endpoints) == ["127.0.0.1", "127.0.0.2"]
         endpoints.write_text("127.0.0.1\n", encoding="utf-8")
-        with socket.socket() as probe, socket.socket() as cdn_probe:
+        with socket.socket() as probe:
             probe.bind(("0.0.0.0", 0))
-            cdn_probe.bind(("0.0.0.0", 0))
             port = probe.getsockname()[1]
-            cdn_port = cdn_probe.getsockname()[1]
         args = argparse.Namespace(bind="0.0.0.0", port=port, path="/bond", cert=cert,
                                   key=key, max_paths=2, allow_private_destinations=True,
                                   url=f"wss://localhost:{port}/bond", ca_file=cert,
-                                  endpoints=str(endpoints), probe_rate=20, secret="example_" * 8,
-                                  cdn_port=cdn_port, cdn_cert=cdn_cert, cdn_key=cdn_key)
+                                  endpoints=str(endpoints), probe_rate=20, secret="example_" * 8)
         session = bond.Session()
         gateway = asyncio.create_task(bond.gateway(args))
         jobs = [session.start(session.maintain())]
         instance = uuid.uuid4().hex
-        cdn_args = argparse.Namespace(**(vars(args) | {
-            "cdn": True, "endpoints": None, "url": f"wss://localhost:{cdn_port}/bond", "ca_file": cdn_cert,
-        }))
-        cdn_edges = patch.object(bond, "cloudflare_edges", return_value=["127.0.0.2"])
-        cdn_edges.start()
-        for path_args in (args, cdn_args):
+        extra = argparse.Namespace(**(vars(args) | {"v2ray": parse_link(PROFILE), "endpoints": None}))
+
+        @contextlib.asynccontextmanager
+        async def proxy_socket(path_args, peer, host, port):
+            assert path_args.v2ray and peer == "104.18.37.228" and host == "localhost"
+            with socket.socket() as connection:
+                connection.setblocking(False)
+                await asyncio.get_running_loop().sock_connect(connection, ("127.0.0.1", port))
+                yield connection
+
+        patches = (
+            patch.object(bond, "edge_candidates", return_value=["104.18.37.228"]),
+            patch.object(bond, "v2ray_socket", new=proxy_socket),
+        )
+        for override in patches:
+            override.start()
+        for path_args in (args, extra):
             jobs.append(session.start(bond.discovery(path_args, urlsplit(path_args.url), session, instance)))
         try:
             await wait_for(lambda: len(session.pool.lanes) == 2)
@@ -278,7 +287,8 @@ async def verify():
             session.close()
             gateway.cancel()
             await asyncio.gather(gateway, *jobs, return_exceptions=True)
-            cdn_edges.stop()
+            for override in patches:
+                override.stop()
 
 
 if __name__ == "__main__":

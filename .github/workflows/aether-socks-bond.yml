@@ -30,7 +30,7 @@ jobs:
               assert archive.testzip() is None
               names = {
                   "aether-socks-bond/" + name
-                  for name in ("README.md", "bond.py", "requirements.txt", "endpoints.example.txt", "install-service.sh", "aether_transport.py", "peers-masque.txt", "peers-wireguard.txt", "bond-panel.sh")
+                  for name in ("README.md", "bond.py", "requirements.txt", "endpoints.example.txt", "install-service.sh", "aether_transport.py", "v2ray_transport.py", "peers-masque.txt", "peers-wireguard.txt", "bond-panel.sh")
               }
               assert set(archive.namelist()) == names
               for name in names:
@@ -100,60 +100,19 @@ jobs:
           sudo awk '/Max open files/ {found=($4==16384 && $5==16384)} END {exit !found}' "/proc/$client_pid/limits"
           sudo grep -Fx '2001:4860:4860::8888' /opt/aether-bond/client-extra/peers-masque.txt
           sudo cmp bond.py /opt/aether-bond/client-extra/bond.py
-          printf '11\ngateway-extra\n700\n11\nclient-extra\nwss://tun.invalid:8443/bond\n700\n0\n' |
-            sudo bash bond-panel.sh > "$test_dir/hybrid-menu"
-          test "$(grep -c 'Hybrid settings saved.' "$test_dir/hybrid-menu")" = 2
-          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 1 \
-            -subj /CN=tun.invalid -addext 'subjectAltName=DNS:tun.invalid' \
-            -out "$test_dir/cdn-cert.pem" -keyout "$test_dir/cdn-key.pem"
-          printf '12\ngateway-extra\ntun.invalid\n%s\n%s\n2053\n0\n' \
-            "$test_dir/cdn-cert.pem" "$test_dir/cdn-key.pem" |
-            sudo bash bond-panel.sh | grep -F 'CDN TLS listener saved.'
-          sudo systemctl restart aether-bond-gateway-extra aether-bond-client-extra
-          for i in {1..40}; do
-            if sudo ss -Hltn 'sport = :2053' | grep -F '0.0.0.0:2053'; then break; fi
-            sleep 0.25
-          done
-          openssl s_client -connect 127.0.0.1:2053 -servername tun.invalid \
-            -CAfile "$test_dir/cdn-cert.pem" -verify_hostname tun.invalid -verify_return_error </dev/null
-
-          mkdir -p "$test_dir/bin"
-          cat > "$test_dir/bin/certbot" <<'SH'
-          #!/bin/sh
-          set -eu
-          for arg do
-            if [ "${previous:-}" = '--cert-name' ]; then
-              install -d "/etc/letsencrypt/live/$arg"
-              install -m 0644 "$BOND_TEST_CERT" "/etc/letsencrypt/live/$arg/fullchain.pem"
-              install -m 0600 "$BOND_TEST_KEY" "/etc/letsencrypt/live/$arg/privkey.pem"
-              exit 0
-            fi
-            previous=$arg
-          done
-          exit 1
-          SH
-          chmod 0755 "$test_dir/bin/certbot"
-          printf '13\ngateway-extra\ntun.invalid\n0\n' |
-            sudo env PATH="$test_dir/bin:$PATH" BOND_TEST_CERT="$test_dir/cdn-cert.pem" BOND_TEST_KEY="$test_dir/cdn-key.pem" \
-            bash bond-panel.sh | grep -F 'CDN endpoint: wss://tun.invalid:2053/bond'
-          sudo grep -F 'LoadCredential=cdn-cert:/etc/letsencrypt/live/bond-gateway-extra-tun.invalid/fullchain.pem' \
-            /etc/systemd/system/aether-bond-gateway-extra.service.d/60-bond-cdn.conf
-          sudo sh -n /etc/letsencrypt/renewal-hooks/deploy/60-bond-gateway-extra
-          systemctl is-active --quiet aether-bond-gateway-extra aether-bond-client-extra
-          sudo env BOND_INSTANCE=cdn-test BOND_LISTEN_PORT=1082 BOND_PAIRING_TOKEN_FILE="$test_dir/named-pairing" bash install-service.sh pair-cdn wss://tun.invalid:8443/bond
-          systemctl show -p ExecStart --value aether-bond-client-cdn-test | grep -F -- '--cdn-only'
-          printf '14\nclient\nauto\n0\n' |
-            sudo bash bond-panel.sh | grep -F 'Saved 32 CDN candidates'
-          test "$(wc -l </opt/aether-bond/client/cdn-edges.txt)" = 32
-          grep -Fx '172.67.193.59' /opt/aether-bond/client/cdn-edges.txt
-          grep -Fx '104.18.37.228' /opt/aether-bond/client/cdn-edges.txt
-          printf '14\nclient-extra\n172.67.193.59 104.18.37.228\n0\n' |
-            sudo bash bond-panel.sh | grep -F 'Saved 2 CDN candidates'
-          sudo grep -Fx '104.18.37.228' /opt/aether-bond/client-extra/cdn-edges.txt
-          printf '14\nclient-extra\ndns\n0\n' | sudo bash bond-panel.sh | grep -F 'CDN DNS discovery selected.'
-          test ! -e /opt/aether-bond/client-extra/cdn-edges.txt
-          sudo ss -Hltn 'sport = :1082' | grep -F '127.0.0.1:1082'
-          printf '8\nclient-cdn-test\nclient-cdn-test\n0\n' | sudo bash bond-panel.sh | grep -F 'Tunnel removed.'
+          printf '11\nclient-extra\nvless://11111111-2222-4333-8444-555555555555@edge.example:2053?security=tls&type=ws\n/usr/bin/true\n0\n' |
+            sudo bash bond-panel.sh | grep -F 'V2Ray profile saved.'
+          sudo test -x /opt/aether-bond/client-extra/xray
+          test "$(sudo stat -c '%a' /etc/aether-bond/client-extra/v2ray-profile)" = 600
+          sudo grep -F 'LoadCredential=v2ray-profile:' /etc/systemd/system/aether-bond-client-extra.service.d/61-bond-v2ray.conf
+          printf '12\nclient-extra\n172.67.193.59 104.18.37.228\n0\n' |
+            sudo bash bond-panel.sh | grep -F 'Saved 2 V2Ray candidates'
+          sudo grep -Fx '104.18.37.228' /opt/aether-bond/client-extra/v2ray-edges.txt
+          printf '10\nclient-extra\n0\n' | sudo bash bond-panel.sh | grep -F 'Tunnel core updated.'
+          systemctl is-active --quiet aether-bond-client-extra
+          printf '11\nclient-extra\noff\n0\n' |
+            sudo bash bond-panel.sh | grep -F 'V2Ray disabled in configuration.'
+          test ! -e /etc/aether-bond/client-extra/v2ray-profile
           printf '8\nclient-extra\nclient-extra\n0\n' | sudo bash bond-panel.sh | grep -F 'Tunnel removed.'
           test ! -e /etc/systemd/system/aether-bond-client-extra.service
           systemctl is-active --quiet aether-bond-client
