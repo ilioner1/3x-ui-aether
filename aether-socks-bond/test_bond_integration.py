@@ -2,11 +2,13 @@ import argparse
 import asyncio
 import contextlib
 import datetime
+import json
 import os
 from pathlib import Path
 import socket
 import ssl
 import tempfile
+import uuid
 from urllib.parse import urlsplit
 from unittest.mock import patch
 
@@ -146,6 +148,41 @@ async def verify_socks_connection_limit():
     print("PASS: newly accepted SOCKS connections are capped before their handshake")
 
 
+async def verify_hybrid():
+    sample = lambda address: (None, None, None, None, (address, 443))
+    assert bond.cloudflare_edges(map(sample, (
+        "188.114.96.3", "188.114.96.3", "2606:4700::1", "213.189.26.86"
+    ))) == ["188.114.96.3", "2606:4700::1"]
+    with tempfile.TemporaryDirectory() as temporary:
+        binary = Path(temporary) / "aether"
+        binary.touch()
+        settings = Path(temporary) / "hybrid.json"
+        settings.write_text(json.dumps({
+            "cdn_url": "wss://tun.example.com:8443/bond", "path_limit": 700
+        }), encoding="utf-8")
+        args = argparse.Namespace(
+            mode="client", url="wss://213.189.26.86/bond", max_paths=500,
+            aether_bin=str(binary), aether_mode="masque", aether_state=temporary,
+            aether_port=None, endpoints="peers.txt", socks_port=0,
+        )
+        bond.hybrid_settings(settings, args)
+        with patch.object(bond.os, "access", return_value=True), patch.object(
+            bond, "discovery", return_value=None
+        ) as discover:
+            task = asyncio.create_task(bond.client(args))
+            try:
+                await wait_for(lambda: discover.await_count == 2)
+                masque, cdn = (call.args for call in discover.await_args_list)
+                assert masque[2] is cdn[2] and masque[3] == cdn[3]
+                assert masque[0].aether_bin and cdn[0].aether_bin is None
+                assert cdn[0].max_paths == 16 and masque[0].max_paths + cdn[0].max_paths == 700
+                assert cdn[1].hostname == "tun.example.com"
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    print("PASS: hybrid paths share a Bond session and reject non-Cloudflare DNS answers")
+
+
 async def verify():
     with tempfile.TemporaryDirectory() as temp:
         directory = Path(temp)
@@ -153,6 +190,7 @@ async def verify():
         endpoints = directory / "peers.txt"
         endpoints.write_text("127.0.0.1\n127.0.0.2\n127.0.0.2\n", encoding="utf-8")
         assert bond.load_endpoints(endpoints) == ["127.0.0.1", "127.0.0.2"]
+        endpoints.write_text("127.0.0.1\n", encoding="utf-8")
         with socket.socket() as probe:
             probe.bind(("0.0.0.0", 0))
             port = probe.getsockname()[1]
@@ -163,7 +201,12 @@ async def verify():
         session = bond.Session()
         gateway = asyncio.create_task(bond.gateway(args))
         jobs = [session.start(session.maintain())]
-        jobs.append(session.start(bond.discovery(args, urlsplit(args.url), session)))
+        instance = uuid.uuid4().hex
+        cdn_args = argparse.Namespace(**(vars(args) | {"cdn": True, "endpoints": None}))
+        cdn_edges = patch.object(bond, "cloudflare_edges", return_value=["127.0.0.2"])
+        cdn_edges.start()
+        for path_args in (args, cdn_args):
+            jobs.append(session.start(bond.discovery(path_args, urlsplit(args.url), session, instance)))
         try:
             await wait_for(lambda: len(session.pool.lanes) == 2)
             async with bond.connect(args.url, ssl=ssl.create_default_context(cafile=cert), proxy=None) as denied:
@@ -204,14 +247,16 @@ async def verify():
                     _, socket_writer = await bond.open_target("127.0.0.1", private_target.sockets[0].getsockname()[1], False)
                     socket_writer.close()
                     raise AssertionError("Private destination accepted")
-            print("PASS: verified two data paths, custom IP overrides, ordered traffic, and failover")
+            print("PASS: verified mixed WebSocket paths, ordered SOCKS traffic, and failover")
         finally:
             session.close()
             gateway.cancel()
             await asyncio.gather(gateway, *jobs, return_exceptions=True)
+            cdn_edges.stop()
 
 
 if __name__ == "__main__":
     asyncio.run(verify_500_paths())
     asyncio.run(verify_socks_connection_limit())
+    asyncio.run(verify_hybrid())
     asyncio.run(verify())

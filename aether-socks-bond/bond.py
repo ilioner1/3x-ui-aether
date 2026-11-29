@@ -32,6 +32,17 @@ MAX_STREAMS = 256
 MAX_SOCKS_CONNECTIONS = MAX_STREAMS + 64
 MAX_PENDING_PATHS = 32
 SESSION_GRACE = 45
+HYBRID_PATH_LIMIT = 700
+CDN_PATH_LIMIT = 16
+CDN_HTTPS_PORTS = {443, 2053, 2083, 2087, 2096, 8443}
+CLOUDFLARE_EDGE_NETWORKS = tuple(map(ipaddress.ip_network, (
+    "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "104.16.0.0/13",
+    "104.24.0.0/14", "108.162.192.0/18", "131.0.72.0/22", "141.101.64.0/18",
+    "162.158.0.0/15", "172.64.0.0/13", "173.245.48.0/20", "188.114.96.0/20",
+    "190.93.240.0/20", "197.234.240.0/22", "198.41.128.0/17",
+    "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32",
+    "2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32",
+)))
 
 
 def frame(kind, stream_id, sequence=0, payload=b""):
@@ -143,7 +154,6 @@ class Stream:
         self.remote_finished = False
         self.writer = None
         self.task = None
-        self.ack_task = None
 
     async def send(self, kind, sequence=0, payload=b""):
         await self.session.pool.send(frame(kind, self.id, sequence, payload))
@@ -170,7 +180,6 @@ class Stream:
             while self.receive_next in self.incoming:
                 kind, payload, reserved = self.incoming.pop(self.receive_next)
                 self.session.reorder_frames -= reserved
-                self.receive_next += 1
                 if kind == FIN:
                     writer.write_eof()
                     await writer.drain()
@@ -178,6 +187,7 @@ class Stream:
                 else:
                     writer.write(payload)
                     await writer.drain()
+                self.receive_next += 1
                 if self.remote_finished:
                     break
             self.received.clear()
@@ -236,13 +246,10 @@ class Session:
         return task
 
     def repeat_ack(self, stream):
-        if stream.ack_task is not None and not stream.ack_task.done():
-            return
-
         async def reply():
             with contextlib.suppress(ConnectionError, TimeoutError):
                 await stream.send(ACK, stream.receive_next)
-        stream.ack_task = self.start(reply())
+        self.start(reply())
 
     def retire(self, stream):
         self.streams.pop(stream.id, None)
@@ -421,7 +428,8 @@ def load_endpoints(filename):
 async def connect_lane(args, authority, address, instance, session, active, selection, tls_context):
     port = authority.port or 443
     warp_mode = args.aether_mode if getattr(args, "aether_bin", None) else None
-    family = ipaddress.ip_address(address).version if warp_mode == "masque" else 0
+    cdn = getattr(args, "cdn", False)
+    family = ipaddress.ip_address(address).version if warp_mode == "masque" or cdn else 0
     headers = {"Authorization": "Bearer " + args.secret, "X-Bond-Session": instance}
     if family:
         headers["X-Bond-Path-Family"] = str(family)
@@ -466,12 +474,12 @@ async def connect_lane(args, authority, address, instance, session, active, sele
             lane = Lane(websocket, latency, family=family)
             active[address] = lane
             session.pool.add(lane)
-        transport = f"WARP/{warp_mode}" if warp_mode else "direct"
+        transport = "CDN/wss" if cdn else f"WARP/{warp_mode}" if warp_mode else "direct"
         def path_counts():
             counts = f"active={len(active)}"
             if family:
                 pool = session.pool
-                counts += f" ipv4={len(pool.families[4])} ipv6={len(pool.families[6])}"
+                counts += f" ipv4={len(pool.families[4])} ipv6={len(pool.families[6])} total={len(pool.lanes)}"
             return counts
 
         print(f"Path online {address} RTT={latency*1000:.0f}ms {path_counts()} transport={transport}", flush=True)
@@ -484,8 +492,16 @@ async def connect_lane(args, authority, address, instance, session, active, sele
             print(f"Path offline {address} {path_counts()}", flush=True)
 
 
-async def discovery(args, authority, session):
-    instance = uuid.uuid4().hex
+def cloudflare_edges(resolved):
+    addresses = dict.fromkeys(item[4][0] for item in resolved)
+    return [
+        address for address in addresses
+        if any(ipaddress.ip_address(address) in network for network in CLOUDFLARE_EDGE_NETWORKS)
+    ]
+
+
+async def discovery(args, authority, session, instance=None):
+    instance = instance or uuid.uuid4().hex
     active = {}
     probes = {}
     selection = asyncio.Lock()
@@ -497,7 +513,14 @@ async def discovery(args, authority, session):
                 ipv4 = [address for address in addresses if ":" not in address]
                 ipv6 = [address for address in addresses if ":" in address]
                 addresses = [address for pair in zip_longest(ipv4, ipv6) for address in pair if address]
-            if not addresses:
+            if getattr(args, "cdn", False):
+                resolved = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(
+                    authority.hostname, authority.port or 443, type=socket.SOCK_STREAM
+                ), timeout=5)
+                addresses = cloudflare_edges(resolved)
+                if not addresses:
+                    raise ValueError("CDN hostname did not resolve to a published Cloudflare edge")
+            elif not addresses:
                 if getattr(args, "aether_bin", None):
                     raise ValueError("WARP mode requires a non-empty list of Cloudflare peers")
                 resolved = await asyncio.get_running_loop().getaddrinfo(
@@ -522,7 +545,8 @@ async def discovery(args, authority, session):
                     reason = str(error) or type(error).__name__
                     print(f"Path check failed {finished}: {reason}", flush=True)
             pending_count = len(probes.keys() - active.keys())
-            if address not in probes and pending_count < MAX_PENDING_PATHS:
+            limit = 4 if getattr(args, "cdn", False) else MAX_PENDING_PATHS
+            if address not in probes and pending_count < limit:
                 probes[address] = session.start(
                     connect_lane(args, authority, address, instance, session, active, selection, tls_context)
                 )
@@ -610,6 +634,13 @@ async def client(args):
             raise SystemExit("WARP mode requires an Aether binary, --endpoints and --aether-state.")
         if args.aether_port is None:
             args.aether_port = 2408 if args.aether_mode == "wireguard" else 443
+    if getattr(args, "cdn_only", False):
+        if args.aether_bin or not valid_cdn_url(authority):
+            raise SystemExit("CDN-only requires a Cloudflare WSS hostname.")
+        args.cdn = True
+        args.endpoints = None
+        args.max_paths = min(args.max_paths, CDN_PATH_LIMIT)
+        args.probe_rate = 1
     session = Session()
     connections = set()
 
@@ -621,7 +652,22 @@ async def client(args):
         connections.add(task)
         task.add_done_callback(connections.discard)
 
-    session.start(discovery(args, authority, session))
+    if getattr(args, "cdn_url", None):
+        cdn_authority = urlsplit(args.cdn_url)
+        cdn_paths = min(CDN_PATH_LIMIT, args.max_paths - 1)
+        cdn_args = argparse.Namespace(
+            **(vars(args) | {
+                "cdn": True, "url": args.cdn_url, "aether_bin": None,
+                "endpoints": None, "ca_file": None, "probe_rate": 1,
+                "max_paths": cdn_paths,
+            })
+        )
+        args.max_paths -= cdn_paths
+        instance = uuid.uuid4().hex
+        session.start(discovery(args, authority, session, instance))
+        session.start(discovery(cdn_args, cdn_authority, session, instance))
+    else:
+        session.start(discovery(args, authority, session))
     session.start(session.maintain())
     try:
         async with await asyncio.start_server(
@@ -631,6 +677,38 @@ async def client(args):
             await listener.serve_forever()
     finally:
         session.close()
+
+
+def valid_cdn_url(url):
+    if (
+        url.scheme != "wss" or not url.hostname or "." not in url.hostname
+        or url.username or url.password or (url.port or 443) not in CDN_HTTPS_PORTS
+        or url.path != "/bond" or url.query or url.fragment
+    ):
+        return False
+    try:
+        ipaddress.ip_address(url.hostname)
+    except ValueError:
+        return True
+    return False
+
+
+def hybrid_settings(filename, args):
+    try:
+        settings = json.loads(filename.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return
+    if not isinstance(settings, dict):
+        raise ValueError("Invalid hybrid settings")
+    path_limit = settings.get("path_limit", HYBRID_PATH_LIMIT)
+    if type(path_limit) is not int or not 2 <= path_limit <= HYBRID_PATH_LIMIT:
+        raise ValueError("Hybrid path limit must be between 2 and 700")
+    if args.mode == "client":
+        url = urlsplit(settings.get("cdn_url", ""))
+        if not valid_cdn_url(url) or not args.aether_bin or args.aether_mode != "masque":
+            raise ValueError("Hybrid client requires WARP/MASQUE and a Cloudflare WSS hostname")
+        args.cdn_url = url.geturl()
+    args.max_paths = path_limit
 
 
 def main():
@@ -651,12 +729,17 @@ def main():
     local.add_argument("--aether-bin")
     local.add_argument("--aether-state")
     local.add_argument("--aether-mode", choices=["masque", "wireguard"], default="masque")
+    local.add_argument("--cdn-only", action="store_true")
     local.add_argument("--aether-port", type=int, choices=range(1, 65536), metavar="1..65535")
     local.add_argument("--aether-transport", choices=["h2", "h3"], default="h2")
     local.add_argument("--probe-rate", type=int, default=10, choices=range(1, 51), metavar="1..50")
     for mode in (remote, local):
-        mode.add_argument("--max-paths", type=int, default=8, choices=range(1, 501), metavar="1..500")
+        mode.add_argument("--max-paths", type=int, default=8, choices=range(1, HYBRID_PATH_LIMIT + 1), metavar="1..700")
     args = parser.parse_args()
+    try:
+        hybrid_settings(Path(__file__).with_name("hybrid.json"), args)
+    except (OSError, ValueError, TypeError) as error:
+        raise SystemExit(f"Hybrid configuration error: {error}") from error
     args.secret = token()
     with contextlib.suppress(KeyboardInterrupt):
         asyncio.run(gateway(args) if args.mode == "gateway" else client(args))

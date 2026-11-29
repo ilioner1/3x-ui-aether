@@ -100,6 +100,15 @@ jobs:
           sudo awk '/Max open files/ {found=($4==16384 && $5==16384)} END {exit !found}' "/proc/$client_pid/limits"
           sudo grep -Fx '2001:4860:4860::8888' /opt/aether-bond/client-extra/peers-masque.txt
           sudo cmp bond.py /opt/aether-bond/client-extra/bond.py
+          printf '11\ngateway-extra\n700\n11\nclient-extra\nwss://tun.invalid:8443/bond\n700\n0\n' |
+            sudo bash bond-panel.sh > "$test_dir/hybrid-menu"
+          test "$(grep -c 'Hybrid settings saved.' "$test_dir/hybrid-menu")" = 2
+          sudo systemctl restart aether-bond-gateway-extra aether-bond-client-extra
+          systemctl is-active --quiet aether-bond-gateway-extra aether-bond-client-extra
+          sudo env BOND_INSTANCE=cdn-test BOND_LISTEN_PORT=1082 BOND_PAIRING_TOKEN_FILE="$test_dir/named-pairing" bash install-service.sh pair-cdn wss://tun.invalid:8443/bond
+          systemctl show -p ExecStart --value aether-bond-client-cdn-test | grep -F -- '--cdn-only'
+          sudo ss -Hltn 'sport = :1082' | grep -F '127.0.0.1:1082'
+          printf '8\nclient-cdn-test\nclient-cdn-test\n0\n' | sudo bash bond-panel.sh | grep -F 'Tunnel removed.'
           printf '8\nclient-extra\nclient-extra\n0\n' | sudo bash bond-panel.sh | grep -F 'Tunnel removed.'
           test ! -e /etc/systemd/system/aether-bond-client-extra.service
           systemctl is-active --quiet aether-bond-client

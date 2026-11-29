@@ -16,6 +16,46 @@ The installer prompts for a shared token on first setup and retains it on update
 ## Management menu
 
 Run `sudo bash bond-panel.sh` from the extracted directory on either host.
+
+### Add a Cloudflare CDN path alongside MASQUE
+
+Use an orange-cloud hostname with WebSockets enabled. Send that hostname's
+`/bond` WebSocket upgrades to the same gateway process as MASQUE. Both paths
+use the same token and session. The following example uses Caddy on 8443
+and keeps the existing MASQUE gateway on 443. Use Full (strict) on the
+Cloudflare hostname and a certificate valid for the hostname on Caddy.
+
+    tun.example.com:8443 {
+        reverse_proxy /bond https://127.0.0.1:443 {
+            transport http {
+                tls_trust_pool file /etc/caddy/bond-gateway-ca.pem
+                tls_server_name 203.0.113.10
+            }
+        }
+    }
+
+Replace the server name in the proxy transport with the actual IP covered by
+the gateway certificate and install its public certificate as
+`/etc/caddy/bond-gateway-ca.pem`. If Caddy cannot provision the certificate
+automatically, configure a Cloudflare Origin CA certificate for this hostname.
+Allow the CDN port at the origin, validate Caddy and reload it.
+
+Use menu option 11 on the gateway and client, entering the same total path
+ceiling. On the client provide `wss://tun.example.com:8443/bond`. Apply option
+10 on the gateway first and the client second. To change the CDN hostname,
+repeat options 11 and 10 on the client. The MASQUE gateway and local SOCKS
+port are kept. Hybrid discovery refreshes A and AAAA records and accepts
+only published Cloudflare addresses. It probes one CDN candidate per second,
+permits four pending CDN checks and reserves at most 16 of the 700 available
+path slots for CDN. Actual online path count depends on eligible addresses.
+The client logs `transport=CDN/wss` and `transport=WARP/masque` when paths connect.
+
+For a separate SOCKS listener using Cloudflare CDN alone, select menu options
+4 and then 3, choose an unused client name and port, and enter the same WSS
+URL and gateway pairing token. This mode uses the hostname's normal public
+TLS certificate and does not start Aether. In either CDN mode, multiple
+connections are only possible when DNS returns multiple eligible addresses.
+
 The menu lists existing services and provides status, recent logs, install,
 destination change, gateway pairing token, restart and removal. The original
 services appear as `client` and `gateway`. For additional tunnels, provide a

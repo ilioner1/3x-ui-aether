@@ -97,13 +97,15 @@ tunnel_status() {
 }
 
 install_tunnel() {
-    local role name ip override port service suggested
-    printf '\n  [1] Foreign server  /  Gateway\n  [2] Iran server     /  Client\n\n'
-    read -rp "Select role [1/2]: " role || return 1
+    local role name ip override port service suggested cdn_only url
+    cdn_only=false
+    printf '\n  [1] Foreign server  /  Gateway\n  [2] Iran server     /  MASQUE client\n  [3] Iran server     /  CDN-only client\n\n'
+    read -rp "Select role [1/2/3]: " role || return 1
     case $role in
         1|gateway) role=gateway ;;
         2|client) role=client ;;
-        *) echo "Choose 1 or 2."; return 1 ;;
+        3) role=client; cdn_only=true ;;
+        *) echo "Choose 1, 2 or 3."; return 1 ;;
     esac
     read -rp "Name (blank for default): " name || return 1
     if [[ -n $name && ! $name =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]; then
@@ -146,6 +148,10 @@ install_tunnel() {
         BOND_INSTANCE="$name" BOND_LISTEN_PORT="$port" bash "$installer" gateway-ip "$ip" &&
             printf '\n%sPairing token%s (paste it on the Iran server)\n' "$accent" "$reset" &&
             BOND_INSTANCE="$name" bash "$installer" pairing-token
+    elif $cdn_only; then
+        read -rp "Cloudflare WSS URL: " url || return 1
+        read -rp "Local SOCKS port [1081]: " port || return 1
+        BOND_INSTANCE="$name" BOND_LISTEN_PORT="${port:-1081}" bash "$installer" pair-cdn "$url"
     else
         read -rp "Gateway IP (Enter for new tokens): " ip || return 1
         read -rp "Local SOCKS port [1080]: " port || return 1
@@ -307,6 +313,71 @@ update_tunnel_core() (
     echo "Tunnel core updated."
 )
 
+configure_hybrid() {
+    local directory endpoint limit
+    select_tunnel || return 1
+    directory="/opt/aether-bond/$selected"
+    if [[ $selected == client* ]]; then
+        if ! grep -Fq -- '--aether-mode masque' "/etc/systemd/system/$unit"; then
+            echo "Choose an installed MASQUE client."
+            return 1
+        fi
+        read -rp "CDN hostname or WSS URL (type off to disable): " endpoint || return 1
+        if [[ $endpoint == off ]]; then
+            rm -f -- "$directory/hybrid.json"
+            echo "Hybrid mode disabled in configuration. Apply with option 10."
+            return 0
+        fi
+        [[ -n $endpoint ]] || return 1
+    else
+        endpoint=''
+    fi
+    read -rp "Total path ceiling [700]: " limit || return 1
+    python3 - "$directory" "$endpoint" "${limit:-700}" <<'PY'
+import ipaddress
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+from urllib.parse import urlsplit
+
+directory, endpoint, raw_limit = sys.argv[1:]
+try:
+    limit = int(raw_limit)
+    if not 2 <= limit <= 700:
+        raise ValueError("Path ceiling must be between 2 and 700.")
+    settings = {"path_limit": limit}
+    if endpoint:
+        url = urlsplit(endpoint if "://" in endpoint else f"wss://{endpoint}/bond")
+        if (
+            url.scheme != "wss" or not url.hostname or "." not in url.hostname
+            or url.username or url.password or (url.port or 443) not in {443, 2053, 2083, 2087, 2096, 8443}
+            or url.path != "/bond" or url.query or url.fragment
+        ):
+            raise ValueError("Enter a Cloudflare HTTPS hostname or wss://hostname:port/bond.")
+        try:
+            ipaddress.ip_address(url.hostname)
+        except ValueError:
+            pass
+        else:
+            raise ValueError("The CDN endpoint must be a hostname.")
+        settings["cdn_url"] = url.geturl()
+except ValueError as error:
+    sys.exit(str(error))
+
+with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as staged:
+    try:
+        os.fchmod(staged.fileno(), 0o644)
+        json.dump(settings, staged)
+        staged.close()
+        os.replace(staged.name, Path(directory) / "hybrid.json")
+    finally:
+        Path(staged.name).unlink(missing_ok=True)
+print("Hybrid settings saved. Apply with option 10.")
+PY
+}
+
 while true; do
     printf '\n%s========= AETHER BOND =========%s\n' "$accent" "$reset"
     printf '\n%sMonitor%s\n' "$dim" "$reset"
@@ -315,7 +386,7 @@ while true; do
     printf '%s\n' '  [4] Install / add tunnel' '  [5] Change client destination' \
         '  [6] Show gateway pairing token' '  [7] Restart tunnel' \
         '  [8] Remove tunnel' '  [9] Add bundled IPv6 candidates' \
-        ' [10] Update installed tunnel core' '  [0] Exit'
+        ' [10] Update installed tunnel core' ' [11] Configure MASQUE + CDN' '  [0] Exit'
     read -rp "Select: " action || exit 0
     case $action in
         1) list_tunnels ;;
@@ -331,6 +402,7 @@ while true; do
         8) remove_tunnel ;;
         9) extend_ipv6_peers ;;
         10) update_tunnel_core ;;
+        11) configure_hybrid ;;
         0) exit 0 ;;
         *) echo "Invalid option." ;;
     esac
