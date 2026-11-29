@@ -117,6 +117,28 @@ jobs:
           openssl s_client -connect 127.0.0.1:2053 -servername tun.invalid \
             -CAfile "$test_dir/cdn-cert.pem" -verify_hostname tun.invalid -verify_return_error </dev/null
 
+          mkdir -p "$test_dir/bin"
+          cat > "$test_dir/bin/certbot" <<'SH'
+          #!/bin/sh
+          set -eu
+          for arg do
+            if [ "${previous:-}" = '--cert-name' ]; then
+              install -d "/etc/letsencrypt/live/$arg"
+              install -m 0644 "$BOND_TEST_CERT" "/etc/letsencrypt/live/$arg/fullchain.pem"
+              install -m 0600 "$BOND_TEST_KEY" "/etc/letsencrypt/live/$arg/privkey.pem"
+              exit 0
+            fi
+            previous=$arg
+          done
+          exit 1
+          SH
+          chmod 0755 "$test_dir/bin/certbot"
+          printf '13\ngateway-extra\ntun.invalid\n0\n' |
+            sudo env PATH="$test_dir/bin:$PATH" BOND_TEST_CERT="$test_dir/cdn-cert.pem" BOND_TEST_KEY="$test_dir/cdn-key.pem" \
+            bash bond-panel.sh | grep -F 'CDN endpoint: wss://tun.invalid:2053/bond'
+          sudo grep -F 'LoadCredential=cdn-cert:/etc/letsencrypt/live/bond-gateway-extra-tun.invalid/fullchain.pem' \
+            /etc/systemd/system/aether-bond-gateway-extra.service.d/60-bond-cdn.conf
+          sudo sh -n /etc/letsencrypt/renewal-hooks/deploy/60-bond-gateway-extra
           systemctl is-active --quiet aether-bond-gateway-extra aether-bond-client-extra
           sudo env BOND_INSTANCE=cdn-test BOND_LISTEN_PORT=1082 BOND_PAIRING_TOKEN_FILE="$test_dir/named-pairing" bash install-service.sh pair-cdn wss://tun.invalid:8443/bond
           systemctl show -p ExecStart --value aether-bond-client-cdn-test | grep -F -- '--cdn-only'

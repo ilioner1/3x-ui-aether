@@ -228,7 +228,8 @@ remove_tunnel() {
     systemctl disable --now "$unit" &&
         systemctl clean --what=state "$unit" &&
         rm -f -- "/etc/systemd/system/$unit" "/etc/systemd/system/$unit.d/50-bond-nofile.conf" \
-            "/etc/systemd/system/$unit.d/60-bond-cdn.conf" &&
+            "/etc/systemd/system/$unit.d/60-bond-cdn.conf" \
+            "/etc/letsencrypt/renewal-hooks/deploy/60-bond-$selected" &&
         rm -rf -- "/etc/aether-bond/$selected" "/opt/aether-bond/$selected" &&
         systemctl daemon-reload &&
         echo "Tunnel removed."
@@ -285,7 +286,9 @@ PY
 
 update_tunnel_core() (
     local directory staged backup limit override
-    select_tunnel || return 1
+    if [[ ${1:-} != selected ]]; then
+        select_tunnel || return 1
+    fi
     directory="/opt/aether-bond/$selected"
     [[ -f $directory/bond.py ]] || return 1
     if ! "$directory/.venv/bin/python" -c 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())' "$source_dir/bond.py"; then
@@ -381,6 +384,7 @@ PY
 
 configure_cdn_listener() {
     local hostname cert key port settings directory dropin cert_public key_public pid
+    local automatic=${1:-} lineage='' hook_dir hook candidate
     select_tunnel || return 1
     if [[ $selected != gateway* ]]; then
         echo "Choose an installed gateway."
@@ -391,19 +395,34 @@ configure_cdn_listener() {
     dropin="/etc/systemd/system/$unit.d"
     read -rp "Cloudflare hostname (type off to disable): " hostname || return 1
     if [[ $hostname == off ]]; then
-        rm -f -- "$directory/cdn-port" "$dropin/60-bond-cdn.conf" &&
+        rm -f -- "$directory/cdn-port" "$dropin/60-bond-cdn.conf" \
+            "/etc/letsencrypt/renewal-hooks/deploy/60-bond-$selected" &&
             systemctl daemon-reload &&
             echo "CDN listener disabled in configuration. Apply with option 10."
         return
     fi
-    if [[ ! $hostname =~ ^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$ ]]; then
+    if [[ ! $hostname =~ ^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$ ]] || (( ${#hostname} > 190 )); then
         echo "Enter a DNS hostname without a scheme or port."
         return 1
     fi
-    read -rp "Origin certificate PEM path: " cert || return 1
-    read -rp "Origin private key PEM path: " key || return 1
-    read -rp "CDN HTTPS port [8443]: " port || return 1
-    port=${port:-8443}
+    if [[ $automatic == automatic ]]; then
+        port=''
+        if [[ -r $directory/cdn-port ]]; then
+            read -r port < "$directory/cdn-port"
+        else
+            for candidate in 8443 2053 2083 2087 2096; do
+                if port_free "$candidate"; then
+                    port=$candidate
+                    break
+                fi
+            done
+        fi
+    else
+        read -rp "Origin certificate PEM path: " cert || return 1
+        read -rp "Origin private key PEM path: " key || return 1
+        read -rp "CDN HTTPS port [8443]: " port || return 1
+        port=${port:-8443}
+    fi
     case $port in
         443|2053|2083|2087|2096|8443) ;;
         *) echo "Choose a supported Cloudflare HTTPS port."; return 1 ;;
@@ -421,6 +440,38 @@ configure_cdn_listener() {
             return 1
         fi
     fi
+    if [[ $automatic == automatic ]]; then
+        local cert_name="bond-$selected-${hostname,,}"
+        local dns_token dns_credentials
+        local -a certbot_args=(certonly --non-interactive --agree-tos
+            --register-unsafely-without-email --no-directory-hooks --keep-until-expiring
+            --cert-name "$cert_name" -d "$hostname")
+        lineage="/etc/letsencrypt/live/$cert_name"
+        cert="$lineage/fullchain.pem"
+        key="$lineage/privkey.pem"
+        if [[ ! -s $cert || ! -s $key ]] ||
+            ! openssl x509 -in "$cert" -noout -checkend 604800 >/dev/null; then
+            if ! command -v certbot >/dev/null; then
+                apt-get update && apt-get install -y certbot || return 1
+            fi
+            if ! port_free 80 || ! certbot "${certbot_args[@]}" --standalone --preferred-challenges http; then
+                echo "HTTP validation unavailable. DNS validation needs a Cloudflare token with DNS Edit for this zone."
+                read -rsp "Cloudflare DNS token (Enter to cancel): " dns_token || return 1
+                echo
+                [[ $dns_token =~ ^[A-Za-z0-9_-]+$ ]] || return 1
+                if ! certbot plugins | grep -F 'dns-cloudflare' >/dev/null; then
+                    apt-get update && apt-get install -y python3-certbot-dns-cloudflare || return 1
+                fi
+                install -d -m 0700 /etc/letsencrypt/bond-dns || return 1
+                dns_credentials="/etc/letsencrypt/bond-dns/$cert_name.ini"
+                printf 'dns_cloudflare_api_token = %s\n' "$dns_token" > "$dns_credentials" || return 1
+                chmod 0600 "$dns_credentials" || return 1
+                unset dns_token
+                certbot "${certbot_args[@]}" --dns-cloudflare \
+                    --dns-cloudflare-credentials "$dns_credentials" || return 1
+            fi
+        fi
+    fi
     if ! LC_ALL=C openssl x509 -in "$cert" -noout -checkhost "$hostname" |
         grep -F 'does match certificate' >/dev/null; then
         echo "The certificate does not match the Cloudflare hostname."
@@ -433,17 +484,39 @@ configure_cdn_listener() {
         echo "The certificate and private key do not match."
         return 1
     fi
-    install -d -m 0700 "$settings" &&
-        install -m 0600 -- "$cert" "$settings/cdn-cert.pem" &&
-        install -m 0600 -- "$key" "$settings/cdn-key.pem" &&
-        install -d -m 0755 "$dropin" &&
-        printf '[Service]\nLoadCredential=cdn-cert:%s/cdn-cert.pem\nLoadCredential=cdn-key:%s/cdn-key.pem\n' \
-            "$settings" "$settings" > "$dropin/60-bond-cdn.conf" &&
+    hook_dir=/etc/letsencrypt/renewal-hooks/deploy
+    hook="$hook_dir/60-bond-$selected"
+    if [[ $automatic != automatic ]]; then
+        install -d -m 0700 "$settings" &&
+            { [[ $cert -ef $settings/cdn-cert.pem ]] || install -m 0600 -- "$cert" "$settings/cdn-cert.pem"; } &&
+            { [[ $key -ef $settings/cdn-key.pem ]] || install -m 0600 -- "$key" "$settings/cdn-key.pem"; } || return 1
+        cert="$settings/cdn-cert.pem"
+        key="$settings/cdn-key.pem"
+        rm -f -- "$hook" || return 1
+    fi
+    install -d -m 0755 "$dropin" &&
+        printf '[Service]\nLoadCredential=cdn-cert:%s\nLoadCredential=cdn-key:%s\n' \
+            "$cert" "$key" > "$dropin/60-bond-cdn.conf" &&
         chmod 0644 "$dropin/60-bond-cdn.conf" &&
         printf '%s\n' "$port" > "$directory/cdn-port" &&
         chmod 0644 "$directory/cdn-port" &&
-        systemctl daemon-reload &&
+        systemctl daemon-reload || return 1
+    if [[ $automatic != automatic ]]; then
         echo "CDN TLS listener saved. Apply with option 10."
+        return 0
+    fi
+    install -d -m 0755 "$hook_dir" || return 1
+    cat > "$hook" <<EOF || return 1
+#!/bin/sh
+[ "\${RENEWED_LINEAGE:-}" = "$lineage" ] || exit 0
+exec systemctl try-restart "$unit"
+EOF
+    chmod 0700 "$hook" || return 1
+    if systemctl cat certbot.timer >/dev/null 2>&1; then
+        systemctl enable --now certbot.timer || return 1
+    fi
+    update_tunnel_core selected || return 1
+    printf 'CDN endpoint: wss://%s:%s/bond\n' "$hostname" "$port"
 }
 
 while true; do
@@ -455,7 +528,8 @@ while true; do
         '  [6] Show gateway pairing token' '  [7] Restart tunnel' \
         '  [8] Remove tunnel' '  [9] Add bundled IPv6 candidates' \
         ' [10] Update installed tunnel core' ' [11] Configure MASQUE + CDN' \
-        ' [12] Configure gateway CDN TLS listener' '  [0] Exit'
+        ' [12] Configure gateway CDN TLS listener (manual)' \
+        ' [13] Issue SSL and activate CDN (automatic)' '  [0] Exit'
     read -rp "Select: " action || exit 0
     case $action in
         1) list_tunnels ;;
@@ -473,6 +547,7 @@ while true; do
         10) update_tunnel_core ;;
         11) configure_hybrid ;;
         12) configure_cdn_listener ;;
+        13) configure_cdn_listener automatic ;;
         0) exit 0 ;;
         *) echo "Invalid option." ;;
     esac

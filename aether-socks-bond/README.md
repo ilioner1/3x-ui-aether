@@ -28,6 +28,15 @@ port and certificate. Set the Cloudflare hostname to Full (strict) and allow
 the selected CDN port at the origin. A Cloudflare Origin CA certificate is
 sufficient. Option 12 stages the settings and option 10 applies them.
 
+Option 13 automates certificate issuance and activation on Debian/Ubuntu.
+It reuses a valid managed certificate or installs Certbot as needed. Enter
+the proxied hostname. With TCP 80 free and HTTP-01 reachable, it can issue
+the certificate using only the hostname. If HTTP validation is unavailable,
+it prompts for an optional zone-scoped Cloudflare DNS token and uses DNS-01
+without interrupting anything on port 80. The menu applies the listener and
+prints the client WSS URL. The Certbot renewal hook restarts only the active
+gateway that uses the renewed certificate.
+
 Use menu option 11 on the gateway and client, entering the same total path
 ceiling. On the client provide `wss://tun.example.com:8443/bond`. Apply option
 10 on the gateway first and the client second. To change the CDN hostname,
