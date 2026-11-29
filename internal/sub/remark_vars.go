@@ -682,7 +682,7 @@ func (s *SubService) genTemplatedRemark(inbound *model.Inbound, client model.Cli
 // first link and the name-only part thereafter; displays render the name-only
 // part). With no template it falls back to inbound, host and email joined by "-".
 func (s *SubService) genHostRemark(inbound *model.Inbound, client model.Client, hostRemark string, transport string) string {
-	if s.isAdminClient(client.Email) || s.remarkTemplate == service.DefaultRemarkTemplate {
+	if s.isAdminClient(client.Email) || (s.subscriptionBody && s.remarkTemplate == service.DefaultRemarkTemplate) {
 		return compactConfigLabel(inbound, hostRemark)
 	}
 	if s.remarkTemplate != "" {

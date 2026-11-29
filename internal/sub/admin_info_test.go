@@ -31,7 +31,14 @@ func TestCompactSubscription(t *testing.T) {
 	}
 	s.subscriptionBody = true
 	s.remarkTemplate = service.DefaultRemarkTemplate
-	if got := s.subscriptionStatusNames([]string{"master-example"}, traffic); len(got) != 2 {
-		t.Fatalf("stock master subscription status entries = %v", got)
+	if got := s.subscriptionStatusNames([]string{"master-example"}, traffic); len(got) != 0 {
+		t.Fatalf("non-admin subscription received admin status entries: %v", got)
+	}
+	if got := s.genRemark(inbound, "master-example", "", ""); len([]rune(got)) != 26 {
+		t.Fatalf("stock master link name = %q", got)
+	}
+	if got := s.subscriptionStatusNames([]string{email}, xray.ClientTraffic{}); len(got) != 2 ||
+		!strings.Contains(got[0], unlimitedMark) || !strings.Contains(got[1], unlimitedMark) {
+		t.Fatalf("unlimited subscription status entries = %v", got)
 	}
 }

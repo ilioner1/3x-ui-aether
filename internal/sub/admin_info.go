@@ -6,7 +6,6 @@ import (
 
 	"github.com/mhsanaei/3x-ui/v3/internal/database"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
-	"github.com/mhsanaei/3x-ui/v3/internal/web/service"
 	"github.com/mhsanaei/3x-ui/v3/internal/xray"
 )
 
@@ -62,11 +61,9 @@ func (s *SubService) subscriptionStatusNames(emails []string, traffic xray.Clien
 	if !s.subscriptionBody || len(emails) == 0 {
 		return nil
 	}
-	if s.remarkTemplate != service.DefaultRemarkTemplate {
-		for _, email := range emails {
-			if !s.isAdminClient(email) {
-				return nil
-			}
+	for _, email := range emails {
+		if !s.isAdminClient(email) {
+			return nil
 		}
 	}
 	ctx := remarkContext{stats: traffic}
@@ -75,7 +72,7 @@ func (s *SubService) subscriptionStatusNames(emails []string, traffic xray.Clien
 		timeLeft += " روز"
 	}
 	return []string{
-		expandRemarkVars("حجم باقی\u200cمانده: {{TRAFFIC_LEFT}}", ctx),
+		"حجم باقی\u200cمانده: " + remarkVarValue("TRAFFIC_LEFT", ctx),
 		"زمان باقی\u200cمانده: " + timeLeft,
 	}
 }

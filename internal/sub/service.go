@@ -2697,7 +2697,7 @@ func cloneStringMap(source map[string]string) map[string]string {
 // name-only part on displays); with no template it falls back to the inbound
 // remark, extra and email joined by "-".
 func (s *SubService) genRemark(inbound *model.Inbound, email string, extra string, transport string) string {
-	if s.isAdminClient(email) || s.remarkTemplate == service.DefaultRemarkTemplate {
+	if s.isAdminClient(email) || (s.subscriptionBody && s.remarkTemplate == service.DefaultRemarkTemplate) {
 		return compactConfigLabel(inbound, extra)
 	}
 	if s.remarkTemplate != "" {
