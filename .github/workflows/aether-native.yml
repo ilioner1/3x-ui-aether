@@ -23,7 +23,7 @@ concurrency:
   group: aether-native-release
   cancel-in-progress: true
 env:
-  RELEASE_TAG: v3.11.0-aether.15
+  RELEASE_TAG: v3.11.0-aether.16
 jobs:
   package:
     if: github.repository == 'ilioner1/3x-ui-aether'
@@ -60,7 +60,8 @@ jobs:
           npm --prefix frontend run typecheck
           go test ./internal/sub -run TestSubService_InfoNode
           (cd frontend && npx vitest run --project components src/test/outbound-form-modal.test.tsx src/test/outbounds-loopback-index.test.tsx -t Aether)
-          (cd frontend && npx vitest run --project unit src/test/aether-outbound.test.ts)
+          (cd frontend && npx vitest run --project unit src/test/aether-outbound.test.ts src/test/size-formatter.test.ts)
+          go test ./internal/web/service -run '^TestNetworkRate' -count=1
           go test ./internal/aether ./internal/util/link
           go test ./internal/database -run TestMigrationModelsMatchPanelModels -count=1
           npm --prefix frontend run build

@@ -723,8 +723,8 @@ export class SizeFormatter {
   }
 
   // Same unit ladder as sizeFormat, expressed per-second.
-  static speedFormat(bps: number | null | undefined): string {
-    return SizeFormatter.sizeFormat(bps) + '/s';
+  static speedFormat(bytesPerSecond: number | null | undefined): string {
+    return SizeFormatter.sizeFormat(bytesPerSecond) + '/s';
   }
 }
 
