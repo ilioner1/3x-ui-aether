@@ -1,5 +1,11 @@
 import { useCallback, useSyncExternalStore } from 'react';
 
+export const paletteShortcutModifier = /Mac|iPhone|iPad|iPod/.test(
+  globalThis.navigator?.userAgent ?? '',
+)
+  ? '⌘'
+  : 'Ctrl';
+
 let isOpen = false;
 const listeners = new Set<() => void>();
 

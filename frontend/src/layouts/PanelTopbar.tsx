@@ -2,7 +2,10 @@ import { MoonOutlined, SearchOutlined, SunOutlined } from '@ant-design/icons';
 import { Button } from 'antd';
 import { useLocation } from 'react-router';
 import { useTranslation } from 'react-i18next';
-import { useCommandPalette } from '@/components/command-palette/useCommandPalette';
+import {
+  paletteShortcutModifier,
+  useCommandPalette,
+} from '@/components/command-palette/useCommandPalette';
 import { useTheme } from '@/hooks/useTheme';
 import { isDelegatedPanel } from '@/lib/panel-access';
 import { PANEL_TITLE_KEYS } from '@/routes/panelRoutes';
@@ -27,7 +30,7 @@ export default function PanelTopbar() {
               aria-label={t('commandPalette.title')}
             >
               <span>{t('commandPalette.search')}</span>
-              <kbd>Ctrl K</kbd>
+              <kbd>{paletteShortcutModifier} K</kbd>
             </Button>
           )}
           <Button

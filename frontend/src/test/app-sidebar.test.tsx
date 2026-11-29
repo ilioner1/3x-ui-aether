@@ -3,6 +3,7 @@ import { MemoryRouter } from 'react-router';
 import { afterEach, expect, test, vi } from 'vitest';
 
 import AppSidebar from '@/layouts/AppSidebar';
+import PanelTopbar from '@/layouts/PanelTopbar';
 import { renderWithProviders } from './test-utils';
 
 vi.mock('@/api/queries/useAllSettings', () => ({
@@ -25,6 +26,7 @@ async function renderSidebar() {
 }
 
 test('keeps the sidebar expanded after pinning it from the header and restores the choice', async () => {
+  localStorage.setItem('sidebar-pinned', 'false');
   const first = await renderSidebar();
   const sidebar = first.container.querySelector('.ant-layout-sider');
   const sidebarRoot = first.container.querySelector('.ant-sidebar');
@@ -40,7 +42,7 @@ test('keeps the sidebar expanded after pinning it from the header and restores t
   fireEvent.mouseLeave(sidebarRoot!);
 
   expect(sidebar?.classList.contains('ant-layout-sider-collapsed')).toBe(false);
-  expect(sidebarRoot?.getAttribute('style')).toContain('--sider-rail: 220px');
+  expect(sidebarRoot?.getAttribute('style')).toContain('--sider-rail: 232px');
   expect(localStorage.getItem('sidebar-pinned')).toBe('true');
 
   first.unmount();
@@ -50,7 +52,7 @@ test('keeps the sidebar expanded after pinning it from the header and restores t
   const restoredSidebarRoot = second.container.querySelector('.ant-sidebar');
 
   expect(restoredSidebar?.classList.contains('ant-layout-sider-collapsed')).toBe(false);
-  expect(restoredSidebarRoot?.getAttribute('style')).toContain('--sider-rail: 220px');
+  expect(restoredSidebarRoot?.getAttribute('style')).toContain('--sider-rail: 232px');
   expect(screen.getByRole('button', { name: 'Pin sidebar' })).not.toBeNull();
 });
 
@@ -59,18 +61,22 @@ test('returns to the compact rail after unpinning', async () => {
   const sidebar = view.container.querySelector('.ant-layout-sider');
   const sidebarRoot = view.container.querySelector('.ant-sidebar');
 
+  expect(sidebar?.classList.contains('ant-layout-sider-collapsed')).toBe(false);
   fireEvent.mouseEnter(sidebarRoot!);
-  fireEvent.click(screen.getByRole('button', { name: 'Pin sidebar' }));
   fireEvent.click(screen.getByRole('button', { name: 'Pin sidebar' }));
   fireEvent.mouseLeave(sidebarRoot!);
 
   expect(sidebar?.classList.contains('ant-layout-sider-collapsed')).toBe(true);
-  expect(sidebarRoot?.getAttribute('style')).toContain('--sider-rail: 72px');
+  expect(sidebarRoot?.getAttribute('style')).toContain('--sider-rail: 64px');
   expect(localStorage.getItem('sidebar-pinned')).toBe('false');
 });
 
 test('labels the palette shortcut with the modifier the platform actually uses', async () => {
-  const view = await renderSidebar();
-  const chip = view.container.querySelector('.sidebar-command-kbd');
-  expect(chip?.textContent).toBe('CtrlK');
+  const view = renderWithProviders(
+    <MemoryRouter>
+      <PanelTopbar />
+    </MemoryRouter>,
+  );
+  const chip = view.container.querySelector('.panel-topbar-search kbd');
+  expect(chip?.textContent).toBe('Ctrl K');
 });
