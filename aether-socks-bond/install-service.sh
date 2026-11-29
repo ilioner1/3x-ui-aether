@@ -6,8 +6,8 @@ usage() {
     echo "Usage: sudo bash install-service.sh gateway CERT KEY"
     echo "       sudo bash install-service.sh gateway-ip PUBLIC_IPV4"
     echo "       sudo bash install-service.sh gateway --behind-proxy"
-    echo "       sudo bash install-service.sh pairing-token"
-    echo "       sudo bash install-service.sh pair GATEWAY_IP"
+    echo "       sudo bash install-service.sh pairing-token [NAME]"
+    echo "       sudo bash install-service.sh pair [GATEWAY_IP]"
     echo "       sudo bash install-service.sh client WSS_URL [CA_FILE|-] [ENDPOINTS_FILE]"
     echo "       sudo bash install-service.sh client-masque WSS_URL CA_FILE|- [PEER_FILE]"
     echo "       sudo bash install-service.sh client-wireguard WSS_URL CA_FILE|- [PEER_FILE]"
@@ -22,6 +22,9 @@ role=${1:-}
 source_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 instance=${BOND_INSTANCE:-}
 listen_override=${BOND_LISTEN_PORT:-}
+if [[ $role == pairing-token && $# -eq 2 ]]; then
+    instance=$2
+fi
 if [[ -n $instance && ! $instance =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]; then
     echo "Invalid tunnel name." >&2
     exit 2
@@ -32,7 +35,7 @@ if [[ -n $listen_override ]] &&
     exit 2
 fi
 suffix=${instance:+-$instance}
-if [[ $role == pairing-token && $# -eq 1 ]]; then
+if [[ $role == pairing-token && $# -le 2 ]]; then
     gateway_dir=/etc/aether-bond/gateway$suffix
     if [[ ! -s $gateway_dir/token || ! -s $gateway_dir/gateway-cert.pem ]]; then
         echo "Install the gateway with its TLS certificate before generating a pairing token." >&2
@@ -53,11 +56,14 @@ payload = {
 port_file = directory / "port"
 if port_file.exists():
     payload["port"] = int(port_file.read_text(encoding="ascii"))
+host_file = directory / "gateway-ip"
+if host_file.exists():
+    payload["host"] = host_file.read_text(encoding="ascii").strip()
 print("bond1." + base64.urlsafe_b64encode(json.dumps(payload).encode("ascii")).decode("ascii").rstrip("="))
 PY
     exit
 fi
-if [[ $role == pair && $# -eq 2 ]]; then
+if [[ $role == pair && $# -le 2 ]]; then
     pairing_dir=$(mktemp -d)
     trap 'rm -rf -- "$pairing_dir"' EXIT
     if [[ -n ${BOND_PAIRING_TOKEN_FILE:-} ]]; then
@@ -66,7 +72,7 @@ if [[ $role == pair && $# -eq 2 ]]; then
         read -rsp 'Pairing token: ' pairing_token </dev/tty
         echo >&2
     fi
-    if ! gateway_url=$(printf '%s\n' "$pairing_token" | python3 -c '
+    if ! gateway_pair=$(printf '%s\n' "$pairing_token" | python3 -c '
 import base64
 import ipaddress
 import json
@@ -75,15 +81,15 @@ import sys
 from pathlib import Path
 
 try:
-    address = ipaddress.ip_address(sys.argv[1])
-    if "%" in str(address):
-        raise ValueError
     directory = Path(sys.argv[2])
     token = sys.stdin.readline(32769).strip()
     if len(token) > 32768 or not token.startswith("bond1."):
         raise ValueError
     data = token[6:]
     payload = json.loads(base64.b64decode(data + "=" * (-len(data) % 4), altchars=b"-_", validate=True))
+    address = ipaddress.ip_address(sys.argv[1] or payload["host"])
+    if "%" in str(address):
+        raise ValueError
     secret, certificate = payload["token"], payload["certificate"]
     port = payload.get("port", 443)
     if type(port) is not int or not 1 <= port <= 65535:
@@ -95,15 +101,17 @@ try:
     (directory / "token").write_text(secret + "\n", encoding="ascii")
     (directory / "ca.pem").write_text(certificate, encoding="ascii")
 except (ValueError, AttributeError, KeyError, TypeError):
-    sys.exit("Invalid gateway IP or pairing token.")
+    sys.exit("Invalid gateway IP or pairing token. Older tokens require the gateway IP.")
 host = f"[{address}]" if address.version == 6 else str(address)
-print(f"wss://{host}:{port}/bond" if port != 443 else f"wss://{host}/bond")
-' "$2" "$pairing_dir"); then
+url = f"wss://{host}:{port}/bond" if port != 443 else f"wss://{host}/bond"
+print(address, url)
+' "${2:-}" "$pairing_dir"); then
         exit 2
     fi
     unset pairing_token
+    read -r gateway_ip gateway_url <<< "$gateway_pair"
     openssl verify -partial_chain -trusted "$pairing_dir/ca.pem" \
-        -verify_ip "$2" "$pairing_dir/ca.pem" >/dev/null
+        -verify_ip "$gateway_ip" "$pairing_dir/ca.pem" >/dev/null
     BOND_TOKEN_FILE="$pairing_dir/token" bash "$source_dir/install-service.sh" \
         client-masque "$gateway_url" "$pairing_dir/ca.pem"
     exit
@@ -128,6 +136,7 @@ if [[ $role == gateway-ip && $# -eq 2 ]]; then
         export BOND_TOKEN_FILE="$temporary_tls/token"
     fi
     bash "$source_dir/install-service.sh" gateway "$temporary_tls/cert.pem" "$temporary_tls/key.pem"
+    printf '%s\n' "$gateway_ip" > "$gateway_dir/gateway-ip"
     exit
 fi
 cert= key= ca= endpoints= capabilities= warp_mode= aether_binary=

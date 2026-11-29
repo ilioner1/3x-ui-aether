@@ -19,13 +19,16 @@ Run `sudo bash bond-panel.sh` from the extracted directory on either host.
 The menu lists existing services and provides status, recent logs, install,
 destination change, gateway pairing token, restart and removal. The original
 services appear as `client` and `gateway`. For additional tunnels, provide a
-name and an unused local port. Clients listen on localhost. The gateway
-installation option takes the public IPv4 address to issue its TLS certificate
-and prints the pairing token with the configured gateway port.
+name and an unused local port. Clients listen on localhost. Choose the server
+role by number. The gateway wizard detects its public IPv4 address, accepts an
+override and suggests a free alternate TCP port if 443 is occupied. It prints
+the pairing token after installation. The token carries the gateway address
+and port, so the client can leave the gateway IP prompt blank. Older tokens
+still need the gateway IP.
 
 To move an existing client, install a gateway on the new foreign host, then
 use **Change client destination** on the Iran host and enter the new gateway
-IP and pairing token. The menu retains the client's local SOCKS port and
+pairing token. The menu retains the client's local SOCKS port and
 restarts the client. If it cannot establish an authenticated MASQUE path
 within 75 seconds, it restores the previous client configuration.
 

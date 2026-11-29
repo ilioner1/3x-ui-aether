@@ -9,6 +9,34 @@ fi
 
 installer="$(cd -- "$(dirname -- "$0")" && pwd)/install-service.sh"
 
+accent='' dim='' reset=''
+if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then
+    accent=$'\033[1;36m'
+    dim=$'\033[2m'
+    reset=$'\033[0m'
+fi
+
+detect_public_ip() {
+    local candidate
+    candidate=$(ip -4 route get 1.1.1.1 2>/dev/null |
+        awk '{for(i=1;i<NF;i++) if ($i == "src") {print $(i+1); exit}}')
+    if [[ -n $candidate ]] && is_public_ipv4 "$candidate"; then
+        printf '%s\n' "$candidate"
+        return
+    fi
+    candidate=$(curl -4 -fsS --noproxy '*' --max-time 5 https://api.ipify.org 2>/dev/null) || return 1
+    is_public_ipv4 "$candidate" && printf '%s\n' "$candidate"
+}
+
+is_public_ipv4() {
+    python3 -c 'import ipaddress,sys; ip=ipaddress.IPv4Address(sys.argv[1]); sys.exit(not ip.is_global or ip.is_multicast)' "$1" 2>/dev/null
+}
+
+port_free() {
+    local listeners
+    listeners=$(ss -Hltn "sport = :$1") && [[ -z $listeners ]]
+}
+
 list_tunnels() {
     local file unit service port state enabled
     printf '%-27s %-8s %-12s %s\n' "Tunnel" "Port" "State" "Startup"
@@ -30,8 +58,24 @@ list_tunnels() {
 }
 
 select_tunnel() {
+    local file name
+    local -a choices=()
     list_tunnels
-    read -rp "Tunnel name: " selected || return 1
+    for file in /etc/systemd/system/aether-bond-*.service; do
+        [[ -f $file ]] || continue
+        name=${file##*/}
+        name=${name#aether-bond-}
+        choices+=("${name%.service}")
+        printf '  [%s] %s\n' "${#choices[@]}" "${choices[-1]}"
+    done
+    if (( ${#choices[@]} == 0 )); then
+        echo "No installed tunnels."
+        return 1
+    fi
+    read -rp "Tunnel number or name: " selected || return 1
+    if [[ $selected =~ ^[1-9][0-9]{0,4}$ ]] && (( selected <= ${#choices[@]} )); then
+        selected=${choices[selected-1]}
+    fi
     if [[ ! $selected =~ ^(client|gateway)(-[a-z0-9][a-z0-9_-]{0,31})?$ ]] ||
         [[ ! -f /etc/systemd/system/aether-bond-$selected.service ]]; then
         echo "Tunnel not found." >&2
@@ -52,11 +96,13 @@ tunnel_status() {
 }
 
 install_tunnel() {
-    local role name ip port service
-    read -rp "Role (client/gateway): " role || return 1
+    local role name ip override port service suggested
+    printf '\n  [1] Foreign server  /  Gateway\n  [2] Iran server     /  Client\n\n'
+    read -rp "Select role [1/2]: " role || return 1
     case $role in
-        client|gateway) ;;
-        *) echo "Enter client or gateway."; return 1 ;;
+        1|gateway) role=gateway ;;
+        2|client) role=client ;;
+        *) echo "Choose 1 or 2."; return 1 ;;
     esac
     read -rp "Name (blank for default): " name || return 1
     if [[ -n $name && ! $name =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]; then
@@ -69,12 +115,38 @@ install_tunnel() {
         return 1
     fi
     if [[ $role == gateway ]]; then
-        read -rp "Public IPv4 of this gateway: " ip || return 1
-        read -rp "Gateway port [443]: " port || return 1
-        BOND_INSTANCE="$name" BOND_LISTEN_PORT="${port:-443}" bash "$installer" gateway-ip "$ip" &&
+        if ip=$(detect_public_ip); then
+            printf 'Detected public IPv4: %s\n' "$ip"
+            read -rp "Press Enter to use it, or enter a different IPv4: " override || return 1
+            ip=${override:-$ip}
+        else
+            read -rp "Public IPv4 could not be detected. Enter it: " ip || return 1
+        fi
+        suggested=''
+        for port in 443 8443 2053 2083 9443; do
+            if port_free "$port"; then
+                suggested=$port
+                break
+            fi
+        done
+        if [[ -n $suggested && $suggested != 443 ]]; then
+            printf 'TCP 443 is occupied. Suggested free TCP port: %s\n' "$suggested"
+        fi
+        read -rp "Gateway port${suggested:+ [$suggested]}: " port || return 1
+        port=${port:-$suggested}
+        if [[ ! $port =~ ^[1-9][0-9]{0,4}$ ]] || (( port > 65535 )); then
+            echo "Enter a valid TCP port."
+            return 1
+        fi
+        if ! port_free "$port"; then
+            echo "TCP $port is occupied. Choose another port."
+            return 1
+        fi
+        BOND_INSTANCE="$name" BOND_LISTEN_PORT="$port" bash "$installer" gateway-ip "$ip" &&
+            printf '\n%sPairing token%s (paste it on the Iran server)\n' "$accent" "$reset" &&
             BOND_INSTANCE="$name" bash "$installer" pairing-token
     else
-        read -rp "Foreign gateway IP: " ip || return 1
+        read -rp "Gateway IP (Enter for new tokens): " ip || return 1
         read -rp "Local SOCKS port [1080]: " port || return 1
         BOND_INSTANCE="$name" BOND_LISTEN_PORT="${port:-1080}" bash "$installer" pair "$ip"
     fi
@@ -94,7 +166,7 @@ change_destination() (
     if [[ -r $service_dir/port ]]; then
         read -r port < "$service_dir/port"
     fi
-    read -rp "New foreign gateway IP: " ip || return 1
+    read -rp "New gateway IP (Enter for new tokens): " ip || return 1
     backup=$(mktemp -d) || return 1
     if ! cp -a -- "$service_dir" "$backup/settings" ||
         ! cp -a -- "/etc/systemd/system/$unit" "$backup/unit"; then
@@ -155,11 +227,13 @@ remove_tunnel() {
 }
 
 while true; do
-    printf '\nAether Bond\n'
-    printf '%s\n' '1) List tunnels' '2) Tunnel status' '3) Recent logs' \
-        '4) Install / add tunnel' '5) Change client destination' \
-        '6) Show gateway pairing token' '7) Restart tunnel' \
-        '8) Remove tunnel' '0) Exit'
+    printf '\n%s========= AETHER BOND =========%s\n' "$accent" "$reset"
+    printf '\n%sMonitor%s\n' "$dim" "$reset"
+    printf '%s\n' '  [1] List tunnels' '  [2] Tunnel status' '  [3] Recent logs'
+    printf '\n%sManage%s\n' "$dim" "$reset"
+    printf '%s\n' '  [4] Install / add tunnel' '  [5] Change client destination' \
+        '  [6] Show gateway pairing token' '  [7] Restart tunnel' \
+        '  [8] Remove tunnel' '  [0] Exit'
     read -rp "Select: " action || exit 0
     case $action in
         1) list_tunnels ;;

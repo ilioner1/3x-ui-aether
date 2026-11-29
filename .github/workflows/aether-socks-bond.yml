@@ -75,10 +75,15 @@ jobs:
           sudo cmp "$test_dir/token" /etc/aether-bond/client/token
           sudo cmp "$test_dir/cert.pem" /etc/aether-bond/client/gateway-ca.pem
           systemctl show -p ExecStart --value aether-bond-client | grep -F -- '--aether-mode masque'
-          sudo env BOND_INSTANCE=extra BOND_LISTEN_PORT=9443 bash install-service.sh gateway-ip 127.0.0.1
-          sudo env BOND_INSTANCE=extra bash install-service.sh pairing-token > "$test_dir/named-pairing"
-          sudo env BOND_INSTANCE=extra BOND_LISTEN_PORT=1081 BOND_PAIRING_TOKEN_FILE="$test_dir/named-pairing" XUI_AETHER_BINARY=/usr/bin/false bash install-service.sh pair 127.0.0.1
-          systemctl show -p ExecStart --value aether-bond-client-extra | grep -F 'wss://127.0.0.1:9443/bond'
+          printf '4\n1\nextra\n127.0.0.1\n\n0\n' | sudo bash bond-panel.sh > "$test_dir/menu-output"
+          grep -F 'TCP 443 is occupied. Suggested free TCP port:' "$test_dir/menu-output"
+          grep '^bond1\.' "$test_dir/menu-output" > "$test_dir/menu-pairing"
+          sudo bash install-service.sh pairing-token extra > "$test_dir/named-pairing"
+          cmp "$test_dir/menu-pairing" "$test_dir/named-pairing"
+          gateway_port=$(sudo cat /etc/aether-bond/gateway-extra/port)
+          test "$gateway_port" != 443
+          sudo env BOND_INSTANCE=extra BOND_LISTEN_PORT=1081 BOND_PAIRING_TOKEN_FILE="$test_dir/named-pairing" XUI_AETHER_BINARY=/usr/bin/false bash install-service.sh pair
+          systemctl show -p ExecStart --value aether-bond-client-extra | grep -F "wss://127.0.0.1:$gateway_port/bond"
           printf '1\n0\n' | sudo bash bond-panel.sh | grep -E '^client-extra +1081 +active'
           printf '8\nclient-extra\nclient-extra\n0\n' | sudo bash bond-panel.sh | grep -F 'Tunnel removed.'
           test ! -e /etc/systemd/system/aether-bond-client-extra.service
