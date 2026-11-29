@@ -75,7 +75,7 @@ func (s *SubService) subscriptionStatusNames(emails []string, traffic xray.Clien
 		timeLeft += " روز"
 	}
 	return []string{
-		expandRemarkVars("حجم باقی‌مانده: {{TRAFFIC_LEFT}}", ctx),
-		"زمان باقی‌مانده: " + timeLeft,
+		expandRemarkVars("حجم باقی\u200cمانده: {{TRAFFIC_LEFT}}", ctx),
+		"زمان باقی\u200cمانده: " + timeLeft,
 	}
 }

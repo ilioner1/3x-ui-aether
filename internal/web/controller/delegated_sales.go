@@ -139,8 +139,10 @@ func (a *delegatedController) saveSalesSettings(c *gin.Context) {
 	jsonObj(c, nil, nil)
 }
 
-var errSalesOrderConflict = errors.New("order reference already used")
-var errSalesPlanUnavailable = errors.New("sales plan or group unavailable")
+var (
+	errSalesOrderConflict   = errors.New("order reference already used")
+	errSalesPlanUnavailable = errors.New("sales plan or group unavailable")
+)
 
 type salesOrderRequest struct {
 	Reference string `json:"reference"`

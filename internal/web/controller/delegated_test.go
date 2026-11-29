@@ -57,7 +57,8 @@ func TestDelegatedAccountIsolationAndQuota(t *testing.T) {
 	create(&fc)
 	create(&gc)
 	create(&model.ClientInbound{ClientId: f.Id, InboundId: 100})
-	create(&model.Inbound{Id: 100, Remark: "granted-inbound", Protocol: model.VLESS, Port: 24443, Tag: "test-in-1", StreamSettings: `{"network":"tcp","privateKey":"secret-key"}`})
+	create(&model.Inbound{Id: 100, Remark: "granted-inbound", Enable: true, Protocol: model.VLESS, Port: 24443, Tag: "test-in-1",
+		Settings: `{"clients":[]}`, StreamSettings: `{"network":"tcp","privateKey":"secret-key"}`})
 	create(&model.Inbound{Id: 101, Remark: "ungranted-inbound", Protocol: model.VLESS, Port: 24444, Tag: "test-in-2"})
 	create(&model.DelegatedInboundGrant{GroupID: group.ID, InboundID: 100})
 
@@ -166,6 +167,24 @@ func TestDelegatedAccountIsolationAndQuota(t *testing.T) {
 	var count int64
 	if err := db.Model(&model.DelegatedClient{}).Count(&count).Error; err != nil || count != 2 {
 		t.Fatalf("ungranted create added a row: %d %v", count, err)
+	}
+	const expiry = int64(1893456000000)
+	if status, response := postClient("/admin/api/clients/add", fmt.Sprintf(
+		`{"client":{"comment":"expiring client","enable":true,"expiryTime":%d},"inboundIds":[100]}`, expiry)); status != http.StatusOK ||
+		!strings.Contains(response, `"success":true`) {
+		t.Fatalf("create expiring client returned %d: %s", status, response)
+	}
+	var expiring model.ClientRecord
+	if err := db.Where("comment = ?", "expiring client").Take(&expiring).Error; err != nil || expiring.ExpiryTime != expiry {
+		t.Fatalf("created expiry = %d, want %d (err: %v)", expiring.ExpiryTime, expiry, err)
+	}
+	nextExpiry := expiry + 24*60*60*1000
+	if status, response := postClient("/admin/api/clients/update/"+expiring.Email,
+		fmt.Sprintf(`{"expiryTime":%d}`, nextExpiry)); status != http.StatusOK || !strings.Contains(response, `"success":true`) {
+		t.Fatalf("update expiring client returned %d: %s", status, response)
+	}
+	if err := db.First(&expiring, expiring.Id).Error; err != nil || expiring.ExpiryTime != nextExpiry {
+		t.Fatalf("updated expiry = %d, want %d (err: %v)", expiring.ExpiryTime, nextExpiry, err)
 	}
 
 	if err := db.Transaction(func(tx *gorm.DB) error {
