@@ -13,64 +13,6 @@ venv, OpenSSL and iproute2 installed. It installs each role under
 The services continue running after SSH disconnects or Ctrl+C in your shell.
 The installer prompts for a shared token on first setup and retains it on updates.
 
-## Management menu
-
-Run `sudo bash bond-panel.sh` from the extracted directory on either host.
-
-### Add VLESS alongside MASQUE
-
-Use a working VLESS WebSocket + TLS profile on a Cloudflare-proxied hostname.
-The Xray exit must be able to connect by TCP to the existing Bond gateway
-address and port. The gateway can be on the same host as the VLESS exit. Xray
-must be available on the Iran server; the menu looks for an existing Xray,
-including the usual X-UI installation.
-
-On the Iran server, select menu option 11, then 3, and paste the VLESS link
-into the hidden prompt. Option 12 optionally accepts up to 32 Cloudflare IPv4/IPv6
-addresses for that profile. Otherwise the client uses the published Cloudflare
-addresses returned for the address in the link. The selected address changes
-per path while TLS SNI, WebSocket host and path come from the profile.
-PattNG-style links can supply `fp`, `cs`, and `fm` for the TLS fingerprint,
-cipher suites, and TCP fragmentation. Links using `fm` need an Xray build
-that supports TCP fragmentation in `streamSettings.finalmask`. TLS
-certificate verification remains enabled.
-
-Apply option 10 on the client. It restarts the selected service. Inspect
-option 3 for `transport=V2Ray` and `transport=WARP/masque`. Only authenticated
-paths into the same Bond gateway can carry traffic. At most 16 paths are
-reserved for V2Ray. Discovery checks one candidate per second, with up to
-four pending checks, and retires disconnected paths. Under option 11, use 1
-for MASQUE only or 2 for MASQUE + V2Ray with the saved link. Both actions
-apply immediately and restart the selected client if it is running.
-
-The former native CDN listener and CDN-only installation mode are retired.
-On an existing gateway, option 10 removes the native CDN listener and its
-restart hook for this instance and applies the startup latency change to
-downloads. The existing Bond port and TLS credentials still serve both
-MASQUE and the VLESS-backed paths. Migrate CDN-only clients before updating.
-
-Bond keeps negotiated paths open even while idle. The client sends one
-WebSocket ping per idle path interval (45 seconds), and the gateway replies.
-There are no synthetic bulk transfers. Carrier keepalives and reconnections
-also contribute to idle network usage. The first frames of each new stream
-favor an already-open low-RTT path before normal multi-path scheduling.
-
-The menu lists existing services and provides status, recent logs, install,
-destination change, gateway pairing token, restart and removal. The original
-services appear as `client` and `gateway`. For additional tunnels, provide a
-name and an unused local port. Clients listen on localhost. Choose the server
-role by number. The gateway wizard detects its public IPv4 address, accepts an
-override and suggests a free alternate TCP port if 443 is occupied. It prints
-the pairing token after installation. The token carries the gateway address
-and port, so the client can leave the gateway IP prompt blank. Older tokens
-still need the gateway IP.
-
-To move an existing client, install a gateway on the new foreign host, then
-use **Change client destination** on the Iran host and enter the new gateway
-pairing token. The menu retains the client's local SOCKS port and
-restarts the client. If it cannot establish an authenticated MASQUE path
-within 75 seconds, it restores the previous client configuration.
-
 Download the ZIP from GitHub and extract it on both hosts:
 
     curl -fL https://github.com/ilioner1/3x-ui-aether/raw/refs/heads/aether-socks-bond/downloads/aether-socks-bond.zip -o aether-socks-bond.zip
@@ -83,27 +25,6 @@ On the foreign gateway, use your existing certificate and private key:
 
 Behind an existing reverse proxy, use `sudo bash install-service.sh gateway --behind-proxy`
 and forward the HTTPS WebSocket path as described below.
-
-### Pair by gateway IP and token
-
-If the gateway runs directly on TCP 443 with an IP certificate, run the
-following on the gateway after installation. The output is the pairing token:
-
-    sudo bash install-service.sh pairing-token
-
-On the Iran host, provide the certified gateway IP and paste the token at the
-hidden prompt:
-
-    sudo bash install-service.sh pair YOUR_FOREIGN_IP
-
-The pairing token includes the public TLS certificate and the shared secret.
-Keep it private. The gateway private key stays on the gateway. The installer
-checks the certificate against the gateway IP and sets up the client in MASQUE
-mode with the default peers on a fresh install. On an existing client it
-keeps the installed peer list. If the gateway certificate changes, generate
-a new pairing token and pair again.
-
-### Manual client configuration
 
 On the Iran host, enter the same token and trust the copied public certificate
 if you are using the self-signed certificate from setup:
@@ -142,17 +63,10 @@ The Iran connector has logged a successful gateway handshake through
 pass the same gateway check from the Iran host.
 
 The defaults also include the upstream IPv6 gateway `2606:4700:103::1`
-and 300 candidates in its WARP MASQUE prefix, `2606:4700:103::/48`.
+and 96 candidates in its WARP MASQUE prefix, `2606:4700:103::/48`.
 These use Aether's IPv4-embedded IPv6 address format and the bundled IPv4
 peer list as a source. They are candidates and require working IPv6 access
 from the Iran host. The gateway URL can remain IPv4.
-For an installed client, menu option 9 adds missing bundled IPv6 candidates
-to its current list. The client picks them up on its next discovery pass.
-Menu option 10 updates the core of the selected installed tunnel. It restarts
-an active service and preserves the configured peer list and credentials.
-Installations and core updates set a service file-descriptor limit of at
-least 16,384. The client also bounds simultaneous path checks and SOCKS
-connections to leave capacity for the established paths.
 
 This uses Cloudflare WARP over MASQUE HTTP/2 on TCP 443. The client starts a
 local Aether instance for each admitted peer. Bond opens its authenticated
@@ -172,19 +86,17 @@ pass. The starter lists are examples and haven't been verified from your host.
 The list can hold up to 10,000 unique IPs. With traffic available, Bond rotates
 data frames across up to 500 online paths in each direction and skips sockets
 whose write buffers are backed up when another socket is ready. One stream
-can have up to 512 frames in flight. Both ends keep a session-wide buffer
-limit. This release restores the pre-throughput-update transport after a
-reported increase in speed variation. Core updates preserve installed peer
-lists, gateway settings, and credentials. IPs may share a Cloudflare edge
-or network link, so throughput depends on the capacity, latency and loss of
-the actual paths.
+can have 512 unacknowledged frames in flight, and the session bounds its
+retransmission and reordering buffers. IPs may share a Cloudflare edge or
+network link, so throughput depends on the capacity, latency and loss of the
+actual paths. Update the gateway and the client together to use the new window.
 
-In MASQUE mode, discovery alternates between IPv4 and IPv6 candidates.
-Uploads and downloads alternate between address families and rotate through
-the ready paths within each family. Ready paths can take over when queues
-are backed up. Update the gateway first, then the client, to restore this
-scheduling in both directions. The client journal reports the active path
-counts as `ipv4=` and `ipv6=`.
+In MASQUE mode, discovery alternates between IPv4 and IPv6 candidates. While
+both families have writable paths, uploads and downloads alternate families
+and rotate across the paths within each family. If a family is busy or
+unavailable, the other can continue over MASQUE. Update the gateway first
+to enable family-aware scheduling in both directions. The client journal
+reports the active path counts as `ipv4=` and `ipv6=`.
 If the Aether binary is elsewhere, pass its path through `XUI_AETHER_BINARY`
 using `sudo env XUI_AETHER_BINARY=/absolute/path/to/aether bash install-service.sh ...`.
 
@@ -237,6 +149,11 @@ For an existing Nginx HTTPS virtual host, the location is:
         proxy_buffering off;
     }
 
+If using Cloudflare's proxy for your domain, point the DNS record at your own
+gateway and use Full (strict) with a valid origin certificate. Keep WebSockets
+enabled. Verify the upgrade from the Iran host before putting traffic on it.
+Use the hostname rather than a bare CDN IP in the WebSocket URL.
+
 For direct TLS instead of a reverse proxy, run with permissions to bind 443
 and read the certificate and key:
 
@@ -276,8 +193,10 @@ The expected result is the public egress IP of the foreign gateway.
 
 ## Limits
 
-- Both transports carry the same authenticated Bond protocol to the gateway.
-  Eligibility still requires an authenticated round trip for each address.
+- This is a standalone WSS gateway. It uses a `wss://` service URL rather than
+  the existing Aether Cloudflare WARP/MASQUE peer format.
+- Generic Cloudflare ranges are not bundled. An IP's presence in a published
+  CDN range does not establish forwarding to your service.
 - SOCKS5 CONNECT carries TCP. UDP ASSOCIATE is unsupported.
 - Data frames rotate through the live paths; streams share a bounded send
   window. The process does not have X-UI account IDs to enforce per-user rates.
