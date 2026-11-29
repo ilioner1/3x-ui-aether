@@ -33,6 +33,41 @@ class Profile:
     sni: str
     host: str
     path: str
+    fingerprint: str | None
+    cipher_suites: str | None
+    finalmask: dict | None
+
+
+def parse_fragment(value):
+    def valid_range(piece, maximum, minimum=0):
+        if not isinstance(piece, str) or not re.fullmatch(r"[0-9]{1,5}(?:-[0-9]{1,5})?", piece):
+            return False
+        low, _, high = piece.partition("-")
+        return minimum <= int(low) <= int(high or low) <= maximum
+
+    mask = json.loads(value)
+    if not isinstance(mask, dict) or set(mask) != {"tcp"}:
+        raise ValueError
+    layers = mask["tcp"]
+    if not isinstance(layers, list) or not 1 <= len(layers) <= 4:
+        raise ValueError
+    for layer in layers:
+        if not isinstance(layer, dict) or set(layer) != {"type", "settings"} or layer["type"] != "fragment":
+            raise ValueError
+        settings = layer["settings"]
+        if not isinstance(settings, dict) or set(settings) != {"packets", "lengths", "delays", "maxSplit"}:
+            raise ValueError
+        if settings["packets"] != "tlshello" and not valid_range(settings["packets"], 32, 1):
+            raise ValueError
+        for field, minimum, maximum in (("lengths", 1, 16384), ("delays", 0, 10)):
+            values = settings[field]
+            if not isinstance(values, list) or not 1 <= len(values) <= 16:
+                raise ValueError
+            if not all(valid_range(item, maximum, minimum) for item in values):
+                raise ValueError
+        if not valid_range(settings["maxSplit"], 1024):
+            raise ValueError
+    return mask
 
 
 def parse_link(link):
@@ -50,6 +85,7 @@ def parse_link(link):
             or options.get("security") != ["tls"] or options.get("type") != ["ws"]
             or options.get("encryption", ["none"]) != ["none"]
             or options.get("flow") or options.get("allowInsecure", ["0"]) != ["0"]
+            or options.get("insecure", ["0"]) != ["0"]
             or port not in {443, 2053, 2083, 2087, 2096, 8443}
         ):
             raise ValueError
@@ -64,7 +100,19 @@ def parse_link(link):
             raise ValueError
     except (TypeError, ValueError):
         raise ValueError(message) from None
-    return Profile(identity, address, port, sni, host, path)
+    try:
+        if any(len(options.get(key, [])) > 1 for key in ("fp", "cs", "fm")):
+            raise ValueError
+        fingerprint = options.get("fp", [None])[0]
+        if fingerprint is not None and not re.fullmatch(r"[A-Za-z0-9_]{1,80}", fingerprint):
+            raise ValueError
+        ciphers = options.get("cs", [None])[0]
+        if ciphers is not None and not re.fullmatch(r"TLS_[A-Z0-9_]+(?::TLS_[A-Z0-9_]+){0,31}", ciphers):
+            raise ValueError
+        mask = parse_fragment(options["fm"][0]) if "fm" in options else None
+    except (TypeError, ValueError, RecursionError):
+        raise ValueError("Invalid PattNG TLS or TCP fragment settings.") from None
+    return Profile(identity, address, port, sni, host, path, fingerprint, ciphers, mask)
 
 
 def validate_edges(values):
@@ -99,6 +147,17 @@ async def edge_candidates(profile, filename):
 
 
 def xray_config(profile, peer, local_port):
+    tls = {"serverName": profile.sni, "alpn": ["http/1.1"], "allowInsecure": False}
+    if profile.fingerprint:
+        tls["fingerprint"] = profile.fingerprint
+    if profile.cipher_suites:
+        tls["cipherSuites"] = profile.cipher_suites
+    stream = {
+        "network": "ws", "security": "tls", "tlsSettings": tls,
+        "wsSettings": {"host": profile.host, "path": profile.path},
+    }
+    if profile.finalmask:
+        stream["finalmask"] = profile.finalmask
     return {
         "log": {"loglevel": "none"},
         "inbounds": [{
@@ -111,11 +170,7 @@ def xray_config(profile, peer, local_port):
                 "address": peer, "port": profile.port,
                 "users": [{"id": profile.uuid, "encryption": "none"}],
             }]},
-            "streamSettings": {
-                "network": "ws", "security": "tls",
-                "tlsSettings": {"serverName": profile.sni, "alpn": ["http/1.1"]},
-                "wsSettings": {"host": profile.host, "path": profile.path},
-            },
+            "streamSettings": stream,
         }],
     }
 

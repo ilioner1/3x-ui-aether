@@ -30,6 +30,10 @@ hidden prompt. Option 12 optionally accepts up to 32 Cloudflare IPv4/IPv6
 addresses for that profile. Otherwise the client uses the published Cloudflare
 addresses returned for the address in the link. The selected address changes
 per path while TLS SNI, WebSocket host and path come from the profile.
+PattNG-style links can supply `fp`, `cs`, and `fm` for the TLS fingerprint,
+cipher suites, and TCP fragmentation. Links using `fm` need an Xray build
+that supports TCP fragmentation in `streamSettings.finalmask`. TLS
+certificate verification remains enabled.
 
 Apply option 10 on the client. It restarts the selected service. Inspect
 option 3 for `transport=V2Ray` and `transport=WARP/masque`. Only authenticated

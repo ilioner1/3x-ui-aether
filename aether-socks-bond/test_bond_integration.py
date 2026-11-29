@@ -9,7 +9,7 @@ import socket
 import ssl
 import tempfile
 import uuid
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 from unittest.mock import patch
 
 from cryptography import x509
@@ -160,9 +160,28 @@ async def verify_hybrid():
     assert config["settings"]["vnext"][0]["address"] == "104.18.37.228"
     assert config["streamSettings"]["tlsSettings"]["serverName"] == "tls.example"
     assert config["streamSettings"]["wsSettings"] == {"host": "web.example", "path": "/stream"}
+    mask = {"tcp": [
+        {"type": "fragment", "settings": {
+            "packets": "tlshello", "lengths": ["5", "94", "1"], "delays": ["0"], "maxSplit": "0",
+        }},
+        {"type": "fragment", "settings": {
+            "packets": "1-1", "lengths": ["109", "1"], "delays": ["1"], "maxSplit": "355",
+        }},
+    ]}
+    optimized = parse_link(PROFILE + "&" + urlencode({
+        "fp": "unsafe", "cs": "TLS_AES_256_GCM_SHA384:TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+        "fm": json.dumps(mask), "insecure": "0",
+    }))
+    stream = xray_config(optimized, "104.18.37.228", 1089)["outbounds"][0]["streamSettings"]
+    assert stream["finalmask"] == mask
+    assert stream["tlsSettings"]["fingerprint"] == "unsafe"
+    assert stream["tlsSettings"]["cipherSuites"] == optimized.cipher_suites
+    assert stream["tlsSettings"]["allowInsecure"] is False
     assert validate_edges(["104.18.37.228", "2606:4700::1", "104.18.37.228"]) == ["104.18.37.228", "2606:4700::1"]
     for validate, value in ((validate_edges, ["127.0.0.1"]), (parse_link, PROFILE.replace("type=ws", "type=grpc")),
-                            (parse_link, PROFILE + "&allowInsecure=1")):
+                            (parse_link, PROFILE + "&allowInsecure=1"),
+                            (parse_link, PROFILE + "&insecure=1"),
+                            (parse_link, PROFILE + "&" + urlencode({"fm": '{"udp":[]}' } ))):
         try:
             validate(value)
         except ValueError:
