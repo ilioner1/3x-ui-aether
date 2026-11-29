@@ -12,17 +12,17 @@ try {
   delegate.on('pageerror', (error) => console.error('Delegate page error:', error.message));
   delegate.on('response', (response) => {
     const path = new URL(response.url()).pathname;
-    if (response.status() >= 400 && path.includes('/delegate/api/')) {
-      console.error('Delegate API response:', response.status(), path.split('/delegate/api/')[1]);
+    if (response.status() >= 400 && path.includes('/admin/api/')) {
+      console.error('Delegate API response:', response.status(), path.split('/admin/api/')[1]);
     }
   });
-  await delegate.goto(`${base}/delegate/?account=smoke-delegate`);
+  await delegate.goto(`${base}/admin/?account=smoke-delegate`);
   const username = delegate.locator('[autocomplete="username"]');
   await username.waitFor();
   if ((await username.inputValue()) !== 'smoke-delegate') throw new Error('Delegate login name was not prefilled');
   await delegate.locator('[autocomplete="current-password"]').fill('integration-delegate-only');
   await Promise.all([
-    delegate.waitForURL('**/delegate/panel/'),
+    delegate.waitForURL('**/admin/panel/'),
     delegate.locator('button[type="submit"]').click(),
   ]);
   await delegate.getByRole('menuitem', { name: 'Overview', exact: true }).first().waitFor();
@@ -38,27 +38,31 @@ try {
   if (![401, 403, 404].includes(forbidden.status())) {
     throw new Error('Delegate reached the master restart endpoint');
   }
-  await delegate.goto(`${base}/delegate/panel/inbounds`);
+  await delegate.goto(`${base}/admin/panel/inbounds`);
   await delegate.getByText('Delegated smoke VLESS', { exact: true }).first().waitFor();
   if (await delegate.getByRole('button', { name: 'Add Inbound', exact: true }).count()) {
     throw new Error('Delegate could see the Add Inbound action');
   }
-  await delegate.goto(`${base}/delegate/panel/clients`);
+  await delegate.goto(`${base}/admin/panel/clients`);
   await delegate.getByText('delegated-live-client', { exact: true }).first().waitFor();
   await delegate.getByRole('button', { name: 'Add Clients', exact: true }).click();
   const clientForm = delegate.getByRole('dialog');
   await clientForm.getByRole('textbox').first().fill('delegated-browser-client');
   await clientForm.getByRole('button', { name: 'Select all', exact: true }).click();
   await clientForm.getByRole('spinbutton').fill('1');
+  const expiry = clientForm.getByLabel('Expiry', { exact: true });
+  await expiry.fill('2029-12-21 18:00:00');
+  await expiry.press('Enter');
   const created = delegate.waitForResponse((response) =>
-    response.url().endsWith('/delegate/api/clients/add') && response.request().method() === 'POST',
+    response.url().endsWith('/admin/api/clients/add') && response.request().method() === 'POST',
   );
   await clientForm.getByRole('button', { name: 'Create', exact: true }).click();
   const createResponse = await created;
   const result = await createResponse.json();
   const submitted = createResponse.request().postDataJSON();
-  if (!result.success || !result.obj?.subscriptionUrl || submitted.inboundIds.length !== 2) {
-    throw new Error('Delegate select-all form did not create a subscription for both assigned inbounds');
+  if (!result.success || !result.obj?.subscriptionUrl || submitted.inboundIds.length !== 2 ||
+      submitted.client.expiryTime !== new Date('2029-12-21T18:00:00').getTime()) {
+    throw new Error('Delegate create form did not preserve the assigned inbounds and expiry');
   }
   const subscription = delegate.getByRole('dialog', { name: 'Subscription info' });
   await subscription.getByText(result.obj.subscriptionUrl, { exact: true }).waitFor();
@@ -67,7 +71,7 @@ try {
   const enabled = clientRow.getByRole('switch');
   await enabled.waitFor();
   const disabled = delegate.waitForResponse((response) =>
-    response.url().includes('/delegate/api/clients/update') && response.request().method() === 'POST',
+    response.url().includes('/admin/api/clients/update') && response.request().method() === 'POST',
   );
   await enabled.click();
   if (!(await (await disabled).json()).success) throw new Error('Delegate could not disable its client');
@@ -138,6 +142,12 @@ try {
   await page.getByRole('button', { name: 'Save', exact: true }).click();
   if (!(await saved).ok()) throw new Error('Panel rejected the imported outbound');
   console.log('Browser imported and saved the raw Aether URI');
+
+  await page.context().addCookies([{ name: 'lang', value: 'fa-IR', url: origin }]);
+  await page.goto(`${base}/panel/admins`);
+  await page.locator('.sider-nav').getByText('فضای کار', { exact: true }).waitFor();
+  await page.locator('.sider-nav').getByText('مدیریت ادمین‌ها', { exact: true }).waitFor();
+  console.log('Installed panel renders the Persian navigation labels');
 } finally {
   await browser.close();
 }
