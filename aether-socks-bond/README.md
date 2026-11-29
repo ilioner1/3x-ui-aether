@@ -13,6 +13,22 @@ venv, OpenSSL and iproute2 installed. It installs each role under
 The services continue running after SSH disconnects or Ctrl+C in your shell.
 The installer prompts for a shared token on first setup and retains it on updates.
 
+## Management menu
+
+Run `sudo bash bond-panel.sh` from the extracted directory on either host.
+The menu lists existing services and provides status, recent logs, install,
+destination change, gateway pairing token, restart and removal. The original
+services appear as `client` and `gateway`. For additional tunnels, provide a
+name and an unused local port. Clients listen on localhost. The gateway
+installation option takes the public IPv4 address to issue its TLS certificate
+and prints the pairing token with the configured gateway port.
+
+To move an existing client, install a gateway on the new foreign host, then
+use **Change client destination** on the Iran host and enter the new gateway
+IP and pairing token. The menu retains the client's local SOCKS port and
+restarts the client. If it cannot establish an authenticated MASQUE path
+within 75 seconds, it restores the previous client configuration.
+
 Download the ZIP from GitHub and extract it on both hosts:
 
     curl -fL https://github.com/ilioner1/3x-ui-aether/raw/refs/heads/aether-socks-bond/downloads/aether-socks-bond.zip -o aether-socks-bond.zip
