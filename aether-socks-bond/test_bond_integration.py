@@ -8,6 +8,7 @@ import socket
 import ssl
 import tempfile
 from urllib.parse import urlsplit
+from unittest.mock import patch
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -113,6 +114,42 @@ async def verify_500_paths():
     print("PASS: MASQUE rotates across ready paths without a fixed IP family split")
 
 
+async def verify_socks_connection_limit():
+    args = argparse.Namespace(url="wss://localhost/bond", aether_bin=None, socks_port=0)
+    listener = asyncio.get_running_loop().create_future()
+    start_server = asyncio.start_server
+
+    async def capture_listener(*args, **kwargs):
+        server = await start_server(*args, **kwargs)
+        listener.set_result(server.sockets[0].getsockname())
+        return server
+
+    with patch.object(bond, "MAX_SOCKS_CONNECTIONS", 2), patch.object(
+        bond, "discovery", return_value=None
+    ), patch.object(asyncio, "start_server", side_effect=capture_listener):
+        task = asyncio.create_task(bond.client(args))
+        try:
+            address = await asyncio.wait_for(listener, 5)
+            writers = []
+            try:
+                for _ in range(2):
+                    reader, writer = await asyncio.open_connection(*address)
+                    writers.append(writer)
+                    writer.write(b"\x05\x01\x00")
+                    assert await asyncio.wait_for(reader.readexactly(2), 5) == b"\x05\x00"
+                reader, writer = await asyncio.open_connection(*address)
+                writers.append(writer)
+                assert await asyncio.wait_for(reader.read(1), 5) == b""
+            finally:
+                for writer in writers:
+                    writer.close()
+                    await writer.wait_closed()
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    print("PASS: newly accepted SOCKS connections are capped before their handshake")
+
+
 async def verify():
     with tempfile.TemporaryDirectory() as temp:
         directory = Path(temp)
@@ -179,4 +216,5 @@ async def verify():
 
 if __name__ == "__main__":
     asyncio.run(verify_500_paths())
+    asyncio.run(verify_socks_connection_limit())
     asyncio.run(verify())

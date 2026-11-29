@@ -221,7 +221,7 @@ remove_tunnel() {
     [[ $answer == "$selected" ]] || return 1
     systemctl disable --now "$unit" &&
         systemctl clean --what=state "$unit" &&
-        rm -f -- "/etc/systemd/system/$unit" &&
+        rm -f -- "/etc/systemd/system/$unit" "/etc/systemd/system/$unit.d/50-bond-nofile.conf" &&
         rm -rf -- "/etc/aether-bond/$selected" "/opt/aether-bond/$selected" &&
         systemctl daemon-reload &&
         echo "Tunnel removed."
@@ -277,7 +277,7 @@ PY
 }
 
 update_tunnel_core() (
-    local directory staged backup
+    local directory staged backup limit override
     select_tunnel || return 1
     directory="/opt/aether-bond/$selected"
     [[ -f $directory/bond.py ]] || return 1
@@ -287,6 +287,14 @@ update_tunnel_core() (
     staged=$(mktemp -d "$directory/.update.XXXXXX") || return 1
     trap 'rm -rf -- "$staged"' EXIT
     backup="$staged/previous.py"
+    limit=$(systemctl show -p LimitNOFILESoft --value "$unit") || return 1
+    if [[ $limit =~ ^[0-9]+$ ]] && (( limit < 16384 )); then
+        override="/etc/systemd/system/$unit.d"
+        install -d "$override" &&
+            printf '[Service]\nLimitNOFILE=16384\n' > "$staged/nofile.conf" &&
+            install -m 0644 "$staged/nofile.conf" "$override/50-bond-nofile.conf" &&
+            systemctl daemon-reload || return 1
+    fi
     cp -p -- "$directory/bond.py" "$backup" &&
         install -m 0644 "$source_dir/bond.py" "$staged/new.py" &&
         mv -f -- "$staged/new.py" "$directory/bond.py" || return 1

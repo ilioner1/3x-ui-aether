@@ -282,6 +282,7 @@ $capabilities
 ExecStart=$service_dir/.venv/bin/python -u $service_dir/bond.py $args
 Restart=on-failure
 RestartSec=3
+LimitNOFILE=16384
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

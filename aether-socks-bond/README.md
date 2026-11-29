@@ -111,6 +111,9 @@ For an installed client, menu option 9 adds missing bundled IPv6 candidates
 to its current list. The client picks them up on its next discovery pass.
 Menu option 10 updates the core of the selected installed tunnel. It restarts
 an active service and preserves the configured peer list and credentials.
+Installations and core updates set a service file-descriptor limit of at
+least 16,384. The client also bounds simultaneous path checks and SOCKS
+connections to leave capacity for the established paths.
 
 This uses Cloudflare WARP over MASQUE HTTP/2 on TCP 443. The client starts a
 local Aether instance for each admitted peer. Bond opens its authenticated

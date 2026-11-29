@@ -29,6 +29,8 @@ WINDOW = 512
 SESSION_BUFFER_FRAMES = 4096
 RETRY = 1.0
 MAX_STREAMS = 256
+MAX_SOCKS_CONNECTIONS = MAX_STREAMS + 64
+MAX_PENDING_PATHS = 32
 SESSION_GRACE = 45
 
 
@@ -500,7 +502,8 @@ async def discovery(args, authority, session):
                 if not task.cancelled() and (error := task.exception()) is not None:
                     reason = str(error) or type(error).__name__
                     print(f"Path check failed {finished}: {reason}", flush=True)
-            if address not in probes and len(probes) < args.max_paths + 64:
+            pending_count = len(probes.keys() - active.keys())
+            if address not in probes and pending_count < MAX_PENDING_PATHS:
                 probes[address] = session.start(
                     connect_lane(args, authority, address, instance, session, active, selection, tls_context)
                 )
@@ -589,11 +592,21 @@ async def client(args):
         if args.aether_port is None:
             args.aether_port = 2408 if args.aether_mode == "wireguard" else 443
     session = Session()
+    connections = set()
+
+    def accept_socks(reader, writer):
+        if len(connections) >= MAX_SOCKS_CONNECTIONS:
+            writer.close()
+            return
+        task = session.start(socks_client(reader, writer, session))
+        connections.add(task)
+        task.add_done_callback(connections.discard)
+
     session.start(discovery(args, authority, session))
     session.start(session.maintain())
     try:
         async with await asyncio.start_server(
-            lambda reader, writer: socks_client(reader, writer, session), "127.0.0.1", args.socks_port
+            accept_socks, "127.0.0.1", args.socks_port
         ) as listener:
             print(f"SOCKS5 listening on 127.0.0.1:{args.socks_port}", flush=True)
             await listener.serve_forever()
