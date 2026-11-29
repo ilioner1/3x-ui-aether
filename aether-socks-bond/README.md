@@ -40,7 +40,8 @@ option 3 for `transport=V2Ray` and `transport=WARP/masque`. Only authenticated
 paths into the same Bond gateway can carry traffic. At most 16 paths are
 reserved for V2Ray. Discovery checks one candidate per second, with up to
 four pending checks, and retires disconnected paths. Enter `off` in option 11
-and apply option 10 to return to MASQUE only.
+and apply option 10 to return to MASQUE only while keeping the saved VLESS link.
+Enter `on` in option 11 and apply option 10 to resume using the saved link.
 
 The former native CDN listener and CDN-only installation mode are retired.
 On an existing gateway, option 10 removes the native CDN listener and its

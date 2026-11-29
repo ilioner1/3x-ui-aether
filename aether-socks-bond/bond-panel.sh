@@ -341,11 +341,25 @@ configure_v2ray() (
     private="/etc/aether-bond/$selected"
     dropin="/etc/systemd/system/$unit.d"
     umask 077
-    read -rsp "VLESS WS+TLS link (off to disable): " profile || exit 1
+    read -rsp "VLESS WS+TLS link (off to pause, on to resume): " profile || exit 1
     printf '\n'
     if [[ $profile == off ]]; then
-        rm -f -- "$dropin/61-bond-v2ray.conf" "$private/v2ray-profile" || exit 1
-        systemctl daemon-reload && echo "V2Ray disabled in configuration. Apply with option 10."
+        rm -f -- "$dropin/61-bond-v2ray.conf" || exit 1
+        systemctl daemon-reload && echo "V2Ray paused in configuration. Apply with option 10."
+        exit
+    fi
+    staged=$(mktemp -d) || exit 1
+    trap 'rm -rf -- "$staged"' EXIT
+    printf '[Service]\nLoadCredential=v2ray-profile:%s/v2ray-profile\n' "$private" > "$staged/credential.conf" || exit 1
+    if [[ $profile == on ]]; then
+        if [[ ! -s $private/v2ray-profile || ! -x $directory/xray ]]; then
+            echo "No saved V2Ray configuration. Paste a VLESS link first."
+            exit 1
+        fi
+        install -d -m 0755 "$dropin" &&
+            install -m 0644 "$staged/credential.conf" "$dropin/61-bond-v2ray.conf" &&
+            systemctl daemon-reload &&
+            echo "V2Ray resumed in configuration. Apply with option 10."
         exit
     fi
     binary=$(command -v xray || true)
@@ -357,8 +371,6 @@ configure_v2ray() (
         read -rp "Path to the installed Xray executable: " binary || exit 1
     fi
     [[ -f $binary && -x $binary ]] || { echo "Xray executable not found."; exit 1; }
-    staged=$(mktemp -d) || exit 1
-    trap 'rm -rf -- "$staged"' EXIT
     if ! printf '%s\n' "$profile" | "$directory/.venv/bin/python" -c '
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -371,7 +383,6 @@ except ValueError as error:
         exit 1
     fi
     printf '%s\n' "$profile" > "$staged/profile"
-    printf '[Service]\nLoadCredential=v2ray-profile:%s/v2ray-profile\n' "$private" > "$staged/credential.conf"
     install -d -m 0755 "$dropin" &&
         install -m 0755 "$binary" "$directory/xray" &&
         install -m 0600 "$staged/profile" "$private/v2ray-profile" &&
