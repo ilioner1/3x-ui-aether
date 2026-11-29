@@ -133,19 +133,17 @@ pass. The starter lists are examples and haven't been verified from your host.
 The list can hold up to 10,000 unique IPs. With traffic available, Bond rotates
 data frames across up to 500 online paths in each direction and skips sockets
 whose write buffers are backed up when another socket is ready. One stream
-can have up to 2,048 frames in flight when both ends support protocol version
-2, with a 512-frame window for older versions. Both ends keep a session-wide
-buffer limit. Version 2 batches acknowledgments and acknowledges received
-out-of-order frames, so the sender can retransmit the missing frame on another
-path instead of repeating the frames the receiver already has. Paths with more
-outstanding frames are deferred while other paths are ready. IPs may share a
-Cloudflare edge or network link, so throughput depends on the capacity,
-latency and loss of the actual paths.
+can have up to 512 frames in flight. Both ends keep a session-wide buffer
+limit. This release restores the pre-throughput-update transport after a
+reported increase in speed variation. Core updates preserve installed peer
+lists, gateway settings, and credentials. IPs may share a Cloudflare edge
+or network link, so throughput depends on the capacity, latency and loss of
+the actual paths.
 
 In MASQUE mode, discovery alternates between IPv4 and IPv6 candidates.
-Uploads and downloads rotate across all online paths, skipping backed-up
-sockets when another path has more buffer space. Both address families share
-the same rotation. Update the gateway first, then the client, to enable this
+Uploads and downloads alternate between address families and rotate through
+the ready paths within each family. Ready paths can take over when queues
+are backed up. Update the gateway first, then the client, to restore this
 scheduling in both directions. The client journal reports the active path
 counts as `ipv4=` and `ipv6=`.
 If the Aether binary is elsewhere, pass its path through `XUI_AETHER_BINARY`
