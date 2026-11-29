@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ComponentType, CSSProperties } from 'react';
 import { useLocation, useNavigate } from 'react-router';
 import { useTranslation } from 'react-i18next';
-import { Drawer, Layout, Menu, Tooltip } from 'antd';
+import { Drawer, Layout, Menu } from 'antd';
 import type { MenuProps } from 'antd';
 import {
   ApartmentOutlined,
@@ -45,8 +45,8 @@ const SHORTCUT_MODIFIER = /Mac|iPhone|iPad|iPod/.test(navigator.userAgent) ? '‚å
 const DOCS_URL = 'https://docs.sanaei.dev/';
 const REPO_URL = 'https://github.com/MHSanaei/3x-ui';
 const LOGOUT_KEY = '__logout__';
-const RAIL_WIDTH = 72;
-const SIDER_WIDTH = 220;
+const RAIL_WIDTH = 64;
+const SIDER_WIDTH = 232;
 const SIDEBAR_PINNED_KEY = 'sidebar-pinned';
 
 let hoveredAcrossRemounts = false;
@@ -135,7 +135,7 @@ function ThemeCycleButton({
 
 function readSidebarPinned() {
   try {
-    return localStorage.getItem(SIDEBAR_PINNED_KEY) === 'true';
+    return localStorage.getItem(SIDEBAR_PINNED_KEY) !== 'false';
   } catch {
     return false;
   }
@@ -317,12 +317,39 @@ export default function AppSidebar() {
     [settingsChildren, xrayChildren],
   );
 
+  const groupedNavigation = useMemo<NonNullable<MenuProps['items']>>(() => {
+    if (isDelegatedPanel) return toMenuItems(navItems) ?? [];
+    const workspace = navItems.filter(({ key }) => ['/', '/inbounds', '/clients'].includes(key));
+    const access = navItems.filter(({ key }) => key.startsWith('/admins') || key === '/groups');
+    const system = navItems.filter((item) => !workspace.includes(item) && !access.includes(item));
+    return [
+      {
+        key: 'workspace',
+        type: 'group',
+        label: t('menu.panelWorkspace', 'Workspace'),
+        children: toMenuItems(workspace),
+      },
+      {
+        key: 'access',
+        type: 'group',
+        label: t('menu.panelAccess', 'Administration'),
+        children: toMenuItems(access),
+      },
+      {
+        key: 'system',
+        type: 'group',
+        label: t('menu.panelSystem', 'System'),
+        children: toMenuItems(system),
+      },
+    ];
+  }, [navItems, t, toMenuItems]);
+
   const openLink = useCallback(
     async (key: string) => {
       if (key === LOGOUT_KEY) {
-        await HttpUtil.post(isDelegatedPanel ? '/delegate/logout' : '/logout');
+        await HttpUtil.post(isDelegatedPanel ? '/admin/logout' : '/logout');
         const base = window.X_UI_BASE_PATH || '/';
-        window.location.href = isDelegatedPanel ? `${base}delegate/` : base;
+        window.location.href = isDelegatedPanel ? `${base}admin/` : base;
         return;
       }
       navigate(key);
@@ -395,32 +422,6 @@ export default function AppSidebar() {
             </div>
           )}
         </div>
-        <Tooltip
-          title={
-            railCollapsed ? t('commandPalette.title') || 'Command Palette (Ctrl + K)' : undefined
-          }
-          placement="right"
-        >
-          {!isDelegatedPanel && (
-            <button
-              type="button"
-              className={`sidebar-command-trigger${railCollapsed ? ' collapsed' : ''}`}
-              onClick={openCommandPalette}
-              aria-label={t('commandPalette.title') || 'Command Palette (Ctrl + K)'}
-            >
-              <span className="sidebar-command-left">
-                <SearchOutlined aria-hidden className="sidebar-command-icon" />
-                <span className="sidebar-command-text">
-                  {t('commandPalette.search') || 'Search...'}
-                </span>
-              </span>
-              <span className="sidebar-command-kbd">
-                <span className="kbd-cmd">{SHORTCUT_MODIFIER}</span>
-                <span className="kbd-key">K</span>
-              </span>
-            </button>
-          )}
-        </Tooltip>
         <Menu
           theme={currentTheme}
           mode="inline"
@@ -428,7 +429,7 @@ export default function AppSidebar() {
           openKeys={railCollapsed ? undefined : openKeys}
           onOpenChange={(keys) => setOpenKeys(keys as string[])}
           className="sider-nav"
-          items={toMenuItems(navItems)}
+          items={railCollapsed ? toMenuItems(navItems) : groupedNavigation}
           onClick={onMenuClick}
         />
         <Menu
@@ -509,7 +510,7 @@ export default function AppSidebar() {
           openKeys={openKeys}
           onOpenChange={(keys) => setOpenKeys(keys as string[])}
           className="drawer-menu drawer-nav"
-          items={toMenuItems(navItems)}
+          items={groupedNavigation}
           onClick={(info) => {
             onMenuClick(info);
             setDrawerOpen(false);

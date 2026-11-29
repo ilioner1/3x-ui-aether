@@ -156,7 +156,15 @@ func (s *SubClashService) getClash(subId string, host string, legacy bool) (stri
 	traffic.Enable = hasEnabledClient
 	header := subReq.subscriptionUserinfo(traffic)
 
-	if mode, remark := subReq.resolveInfoNodeRemark(subId, emails, traffic, len(proxies) > 0); mode != infoNodeNone {
+	if names := subReq.subscriptionStatusNames(emails, traffic); len(names) > 0 {
+		nodes := make([]map[string]any, 0, len(names))
+		for i, name := range names {
+			nodes = append(nodes, map[string]any{
+				"name": name, "type": "socks5", "server": infoPlaceholderAddress, "port": i + 1,
+			})
+		}
+		proxies = append(nodes, proxies...)
+	} else if mode, remark := subReq.resolveInfoNodeRemark(subId, emails, traffic, len(proxies) > 0); mode != infoNodeNone {
 		dummyProxy := map[string]any{
 			"name":   remark,
 			"type":   "socks5",
@@ -353,7 +361,8 @@ func isDummyProxy(proxy map[string]any) bool {
 	case float64:
 		port = int(p)
 	}
-	return typ == "socks5" && server == "127.0.0.1" && port == 1080
+	return typ == "socks5" && ((server == "127.0.0.1" && port == 1080) ||
+		(server == infoPlaceholderAddress && (port == 1 || port == 2)))
 }
 
 func fallbackProxyName(proxy map[string]any, idx int) string {

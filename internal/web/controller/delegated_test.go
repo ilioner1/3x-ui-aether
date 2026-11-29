@@ -106,18 +106,18 @@ func TestDelegatedAccountIsolationAndQuota(t *testing.T) {
 	if err := json.Unmarshal([]byte(tokenPage), &token); err != nil || token.Obj == "" {
 		t.Fatalf("test session token was not available: %v", err)
 	}
-	if status := send("/delegate/login", url.Values{
+	if status := send("/admin/login", url.Values{
 		"username": {"first-delegate"},
 		"password": {"test-password"},
 		"_csrf":    {token.Obj},
 	}); status != http.StatusOK {
 		t.Fatalf("delegate login status %d", status)
 	}
-	status, page := read("/delegate/api/clients/list/paged")
+	status, page := read("/admin/api/clients/list/paged")
 	if status != http.StatusOK || !strings.Contains(page, f.Email) || strings.Contains(page, g.Email) {
 		t.Fatal("delegate API ownership isolation failed")
 	}
-	if status, inbounds := read("/delegate/api/inbounds/list/slim"); status != http.StatusOK ||
+	if status, inbounds := read("/admin/api/inbounds/list/slim"); status != http.StatusOK ||
 		!strings.Contains(inbounds, "granted-inbound") || strings.Contains(inbounds, "ungranted-inbound") ||
 		strings.Contains(inbounds, "secret-key") {
 		t.Fatal("delegate API exposed an ungranted inbound or its private settings")
@@ -125,13 +125,13 @@ func TestDelegatedAccountIsolationAndQuota(t *testing.T) {
 	if status, _ := read("/master-only-check"); status == http.StatusNoContent {
 		t.Fatal("delegate session was accepted as master")
 	}
-	if status, _ := read("/delegate/api/clients/get/" + g.Email); status != http.StatusNotFound {
+	if status, _ := read("/admin/api/clients/get/" + g.Email); status != http.StatusNotFound {
 		t.Fatalf("cross-account client lookup returned %d", status)
 	}
-	if status := send("/delegate/api/server/restartXrayService", nil); status != http.StatusNotFound {
+	if status := send("/admin/api/server/restartXrayService", nil); status != http.StatusNotFound {
 		t.Fatalf("delegate could call restart route: %d", status)
 	}
-	_, tokenPage = read("/delegate/api/csrf-token")
+	_, tokenPage = read("/admin/api/csrf-token")
 	if err := json.Unmarshal([]byte(tokenPage), &token); err != nil || token.Obj == "" {
 		t.Fatalf("delegate session token was not available: %v", err)
 	}
@@ -154,10 +154,13 @@ func TestDelegatedAccountIsolationAndQuota(t *testing.T) {
 		}
 		return res.StatusCode, string(payload)
 	}
-	if status, _ := postClient("/delegate/api/clients/update/"+g.Email, `{"enable":false}`); status != http.StatusNotFound {
+	if status, _ := postClient("/admin/api/clients/update/"+g.Email, `{"enable":false}`); status != http.StatusNotFound {
 		t.Fatalf("cross-account client write returned %d", status)
 	}
-	if _, response := postClient("/delegate/api/clients/add", `{"client":{"comment":"not granted","enable":true},"inboundIds":[999]}`); !strings.Contains(response, `"success":false`) {
+	if status, _ := postClient("/admin/api/clients/update/"+f.Email, `{"expiryTime":-1}`); status != http.StatusBadRequest {
+		t.Fatalf("invalid admin expiry returned %d", status)
+	}
+	if _, response := postClient("/admin/api/clients/add", `{"client":{"comment":"not granted","enable":true},"inboundIds":[999]}`); !strings.Contains(response, `"success":false`) {
 		t.Fatalf("ungranted create response: %s", response)
 	}
 	var count int64
@@ -191,7 +194,7 @@ func TestDelegatedAccountIsolationAndQuota(t *testing.T) {
 	}
 	_, page = read("/panel/delegated-admins")
 	for _, username := range []string{first.Username, second.Username} {
-		if !strings.Contains(page, `href="/delegate/?account=`+username+`"`) {
+		if !strings.Contains(page, `href="/admin/?account=`+username+`"`) {
 			t.Fatalf("master page is missing the personal login link for %s", username)
 		}
 	}

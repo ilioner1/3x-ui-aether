@@ -73,6 +73,7 @@ import ClientTrafficCell from '@/components/clients/ClientTrafficCell';
 import ClientSpeedTag, { isActiveSpeed } from '@/components/clients/ClientSpeedTag';
 import ClientCardComment from '@/components/clients/ClientCardComment';
 import AppSidebar from '@/layouts/AppSidebar';
+import PanelTopbar from '@/layouts/PanelTopbar';
 import { IntlUtil, SizeFormatter } from '@/utils';
 import { setMessageInstance } from '@/utils/messageBus';
 import { LazyMount } from '@/components/utility';
@@ -1146,13 +1147,17 @@ export default function ClientsPage() {
         width: 220,
         render: (_v, record) => (
           <div className="email-cell">
-            <span className="email">{record.email}</span>
-            {record.subId && (
+            <span className="email">
+              {(isDelegatedPanel || adminClients) && record.comment ? record.comment : record.email}
+            </span>
+            {!isDelegatedPanel && !adminClients && record.subId && (
               <span className="sub" title={record.subId}>
                 {record.subId}
               </span>
             )}
-            <ClientCardComment comment={record.comment} className="sub" />
+            {!isDelegatedPanel && !adminClients && (
+              <ClientCardComment comment={record.comment} className="sub" />
+            )}
           </div>
         ),
       },
@@ -1327,6 +1332,7 @@ export default function ClientsPage() {
         <AppSidebar />
 
         <Layout className="content-shell">
+          <PanelTopbar />
           <Layout.Content id="content-layout" className="content-area">
             <Spin
               aria-live="off"
@@ -1827,7 +1833,11 @@ export default function ClientsPage() {
                                     ) : (
                                       <Badge status={bucketBadgeStatus(bucket)} />
                                     )}
-                                    <span className="tag-name">{row.email}</span>
+                                    <span className="tag-name">
+                                      {(isDelegatedPanel || adminClients) && row.comment
+                                        ? row.comment
+                                        : row.email}
+                                    </span>
                                     {adminClients && row.ownerName && <Tag>{row.ownerName}</Tag>}
                                     {bucket === 'depleted' && (
                                       <Tag color="red" className="status-tag">

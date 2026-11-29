@@ -40,7 +40,7 @@ function readMetaToken(): string | null {
 async function fetchCsrfToken(): Promise<string | null> {
   try {
     const res = await fetch(
-      basePathPrefix + (isDelegatedPanel ? '/delegate/api/csrf-token' : CSRF_TOKEN_PATH),
+      basePathPrefix + (isDelegatedPanel ? '/admin/api/csrf-token' : CSRF_TOKEN_PATH),
       {
         method: 'GET',
         credentials: 'same-origin',
@@ -151,8 +151,8 @@ async function performFetch(
   const query = encodeForm(options.params);
   const scopedUrl = isDelegatedPanel
     ? url
-        .replace(/^\/panel\/(api\/|csrf-token(?=$))/u, '/delegate/$1')
-        .replace(/^\/delegate\/csrf-token$/u, '/delegate/api/csrf-token')
+        .replace(/^\/panel\/(api\/|csrf-token(?=$))/u, '/admin/$1')
+        .replace(/^\/admin\/csrf-token$/u, '/admin/api/csrf-token')
     : url;
   const fullUrl = basePathPrefix + appendQuery(scopedUrl, query);
   const signal = requestSignal(options);
@@ -197,7 +197,7 @@ export async function httpRequest(
       sessionExpired = true;
       window.location.replace(
         isDelegatedPanel
-          ? `${basePathPrefix}/delegate/`
+          ? `${basePathPrefix}/admin/`
           : window.X_UI_BASE_PATH || basePathPrefix || '/',
       );
     }

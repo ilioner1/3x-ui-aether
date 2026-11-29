@@ -286,8 +286,14 @@ func (s *SubJsonService) GetJson(subId string, host string, alwaysReturnArray bo
 	traffic.Enable = hasEnabledClient
 	header = subReq.subscriptionUserinfo(traffic)
 
-	if mode, remark := subReq.resolveInfoNodeRemark(subId, emails, traffic, len(configArray) > 0); mode != infoNodeNone {
-		dummyConfig := s.genDummySocksConfig(remark)
+	if names := subReq.subscriptionStatusNames(emails, traffic); len(names) > 0 {
+		nodes := make([]json_util.RawMessage, 0, len(names))
+		for i, name := range names {
+			nodes = append(nodes, s.genDummySocksConfig(name, infoPlaceholderAddress, i+1))
+		}
+		configArray = append(nodes, configArray...)
+	} else if mode, remark := subReq.resolveInfoNodeRemark(subId, emails, traffic, len(configArray) > 0); mode != infoNodeNone {
+		dummyConfig := s.genDummySocksConfig(remark, "127.0.0.1", 1080)
 		if mode == infoNodeExpired || mode == infoNodeDepleted {
 			configArray = []json_util.RawMessage{dummyConfig}
 		} else {
@@ -1164,15 +1170,15 @@ func (s *SubJsonService) genWireguard(subReq *SubService, inbound *model.Inbound
 	return result
 }
 
-func (s *SubJsonService) genDummySocksConfig(remark string) json_util.RawMessage {
+func (s *SubJsonService) genDummySocksConfig(remark, address string, port int) json_util.RawMessage {
 	outbound := map[string]any{
 		"protocol": "socks",
 		"tag":      "proxy",
 		"settings": map[string]any{
 			"servers": []any{
 				map[string]any{
-					"address": "127.0.0.1",
-					"port":    1080,
+					"address": address,
+					"port":    port,
 				},
 			},
 		},
