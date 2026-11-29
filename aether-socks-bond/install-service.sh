@@ -5,6 +5,8 @@ umask 077
 usage() {
     echo "Usage: sudo bash install-service.sh gateway CERT KEY"
     echo "       sudo bash install-service.sh gateway --behind-proxy"
+    echo "       sudo bash install-service.sh pairing-token"
+    echo "       sudo bash install-service.sh pair GATEWAY_IP"
     echo "       sudo bash install-service.sh client WSS_URL [CA_FILE|-] [ENDPOINTS_FILE]"
     echo "       sudo bash install-service.sh client-masque WSS_URL CA_FILE|- [PEER_FILE]"
     echo "       sudo bash install-service.sh client-wireguard WSS_URL CA_FILE|- [PEER_FILE]"
@@ -17,7 +19,78 @@ fi
 
 role=${1:-}
 source_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+if [[ $role == pairing-token && $# -eq 1 ]]; then
+    gateway_dir=/etc/aether-bond/gateway
+    if [[ ! -s $gateway_dir/token || ! -s $gateway_dir/gateway-cert.pem ]]; then
+        echo "Install the gateway with its TLS certificate before generating a pairing token." >&2
+        exit 1
+    fi
+    openssl x509 -in "$gateway_dir/gateway-cert.pem" -checkend 0 -noout >/dev/null
+    python3 - "$gateway_dir" <<'PY'
+import base64
+import json
+import sys
+from pathlib import Path
+
+directory = Path(sys.argv[1])
+payload = {
+    "token": (directory / "token").read_text(encoding="ascii").strip(),
+    "certificate": (directory / "gateway-cert.pem").read_text(encoding="ascii"),
+}
+print("bond1." + base64.urlsafe_b64encode(json.dumps(payload).encode("ascii")).decode("ascii").rstrip("="))
+PY
+    exit
+fi
+if [[ $role == pair && $# -eq 2 ]]; then
+    pairing_dir=$(mktemp -d)
+    trap 'rm -rf -- "$pairing_dir"' EXIT
+    if [[ -n ${BOND_PAIRING_TOKEN_FILE:-} ]]; then
+        pairing_token=$(<"$BOND_PAIRING_TOKEN_FILE")
+    else
+        read -rsp 'Pairing token: ' pairing_token </dev/tty
+        echo >&2
+    fi
+    if ! gateway_url=$(printf '%s\n' "$pairing_token" | python3 -c '
+import base64
+import ipaddress
+import json
+import re
+import sys
+from pathlib import Path
+
+try:
+    address = ipaddress.ip_address(sys.argv[1])
+    if "%" in str(address):
+        raise ValueError
+    directory = Path(sys.argv[2])
+    token = sys.stdin.readline(32769).strip()
+    if len(token) > 32768 or not token.startswith("bond1."):
+        raise ValueError
+    data = token[6:]
+    payload = json.loads(base64.b64decode(data + "=" * (-len(data) % 4), altchars=b"-_", validate=True))
+    secret, certificate = payload["token"], payload["certificate"]
+    if not re.fullmatch(r"[A-Za-z0-9_-]{32,}", secret):
+        raise ValueError
+    if not certificate.startswith("-----BEGIN CERTIFICATE-----"):
+        raise ValueError
+    (directory / "token").write_text(secret + "\n", encoding="ascii")
+    (directory / "ca.pem").write_text(certificate, encoding="ascii")
+except (ValueError, AttributeError, KeyError, TypeError):
+    sys.exit("Invalid gateway IP or pairing token.")
+host = f"[{address}]" if address.version == 6 else str(address)
+print(f"wss://{host}/bond")
+' "$2" "$pairing_dir"); then
+        exit 2
+    fi
+    unset pairing_token
+    openssl verify -partial_chain -trusted "$pairing_dir/ca.pem" \
+        -verify_ip "$2" "$pairing_dir/ca.pem" >/dev/null
+    BOND_TOKEN_FILE="$pairing_dir/token" bash "$source_dir/install-service.sh" \
+        client-masque "$gateway_url" "$pairing_dir/ca.pem"
+    exit
+fi
 cert= key= ca= endpoints= capabilities= warp_mode= aether_binary=
+wss_url_pattern='^wss://(\[[A-Fa-f0-9:]+\](:[0-9]+)?|[A-Za-z0-9.:-]+)/[A-Za-z0-9/_-]+$'
 case "$role" in
     gateway)
         if [[ $# -eq 2 && $2 == --behind-proxy ]]; then
@@ -47,7 +120,7 @@ case "$role" in
             client-wireguard) warp_mode=wireguard ;;
         esac
         role=client
-        if (( $# < 2 || $# > 4 )) || [[ ! $2 =~ ^wss://[A-Za-z0-9.:-]+/[A-Za-z0-9/_-]+$ ]]; then
+        if (( $# < 2 || $# > 4 )) || [[ ! $2 =~ $wss_url_pattern ]]; then
             usage
             exit 2
         fi

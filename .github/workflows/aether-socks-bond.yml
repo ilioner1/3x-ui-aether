@@ -65,6 +65,15 @@ jobs:
             return 1
           }
           wait_path
+          sudo bash install-service.sh pairing-token > "$test_dir/pairing"
+          if sudo env BOND_PAIRING_TOKEN_FILE="$test_dir/pairing" XUI_AETHER_BINARY=/usr/bin/false bash install-service.sh pair 127.0.0.2; then
+            echo "Pairing accepted a mismatched gateway IP" >&2
+            exit 1
+          fi
+          sudo env BOND_PAIRING_TOKEN_FILE="$test_dir/pairing" XUI_AETHER_BINARY=/usr/bin/false bash install-service.sh pair 127.0.0.1
+          sudo cmp "$test_dir/token" /etc/aether-bond/client/token
+          sudo cmp "$test_dir/cert.pem" /etc/aether-bond/client/gateway-ca.pem
+          systemctl show -p ExecStart --value aether-bond-client | grep -F -- '--aether-mode masque'
           old_pid=$(systemctl show -p MainPID --value aether-bond-gateway)
           sudo kill -KILL "$old_pid"
           for i in {1..40}; do

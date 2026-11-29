@@ -26,6 +26,27 @@ On the foreign gateway, use your existing certificate and private key:
 Behind an existing reverse proxy, use `sudo bash install-service.sh gateway --behind-proxy`
 and forward the HTTPS WebSocket path as described below.
 
+### Pair by gateway IP and token
+
+If the gateway runs directly on TCP 443 with an IP certificate, run the
+following on the gateway after installation. The output is the pairing token:
+
+    sudo bash install-service.sh pairing-token
+
+On the Iran host, provide the certified gateway IP and paste the token at the
+hidden prompt:
+
+    sudo bash install-service.sh pair YOUR_FOREIGN_IP
+
+The pairing token includes the public TLS certificate and the shared secret.
+Keep it private. The gateway private key stays on the gateway. The installer
+checks the certificate against the gateway IP and sets up the client in MASQUE
+mode with the default peers on a fresh install. On an existing client it
+keeps the installed peer list. If the gateway certificate changes, generate
+a new pairing token and pair again.
+
+### Manual client configuration
+
 On the Iran host, enter the same token and trust the copied public certificate
 if you are using the self-signed certificate from setup:
 
