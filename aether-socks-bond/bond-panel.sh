@@ -227,7 +227,8 @@ remove_tunnel() {
     [[ $answer == "$selected" ]] || return 1
     systemctl disable --now "$unit" &&
         systemctl clean --what=state "$unit" &&
-        rm -f -- "/etc/systemd/system/$unit" "/etc/systemd/system/$unit.d/50-bond-nofile.conf" &&
+        rm -f -- "/etc/systemd/system/$unit" "/etc/systemd/system/$unit.d/50-bond-nofile.conf" \
+            "/etc/systemd/system/$unit.d/60-bond-cdn.conf" &&
         rm -rf -- "/etc/aether-bond/$selected" "/opt/aether-bond/$selected" &&
         systemctl daemon-reload &&
         echo "Tunnel removed."
@@ -378,6 +379,73 @@ print("Hybrid settings saved. Apply with option 10.")
 PY
 }
 
+configure_cdn_listener() {
+    local hostname cert key port settings directory dropin cert_public key_public pid
+    select_tunnel || return 1
+    if [[ $selected != gateway* ]]; then
+        echo "Choose an installed gateway."
+        return 1
+    fi
+    settings="/etc/aether-bond/$selected"
+    directory="/opt/aether-bond/$selected"
+    dropin="/etc/systemd/system/$unit.d"
+    read -rp "Cloudflare hostname (type off to disable): " hostname || return 1
+    if [[ $hostname == off ]]; then
+        rm -f -- "$directory/cdn-port" "$dropin/60-bond-cdn.conf" &&
+            systemctl daemon-reload &&
+            echo "CDN listener disabled in configuration. Apply with option 10."
+        return
+    fi
+    if [[ ! $hostname =~ ^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$ ]]; then
+        echo "Enter a DNS hostname without a scheme or port."
+        return 1
+    fi
+    read -rp "Origin certificate PEM path: " cert || return 1
+    read -rp "Origin private key PEM path: " key || return 1
+    read -rp "CDN HTTPS port [8443]: " port || return 1
+    port=${port:-8443}
+    case $port in
+        443|2053|2083|2087|2096|8443) ;;
+        *) echo "Choose a supported Cloudflare HTTPS port."; return 1 ;;
+    esac
+    if [[ -r $settings/port && $port == "$(<"$settings/port")" ]]; then
+        echo "Choose a different port from the existing Gateway."
+        return 1
+    fi
+    if ! port_free "$port"; then
+        pid=$(systemctl show -p MainPID --value "$unit")
+        if [[ ! -r $directory/cdn-port || $port != "$(<"$directory/cdn-port")" ||
+              ! $pid =~ ^[1-9][0-9]*$ ]] ||
+            ! ss -Hltnp "sport = :$port" | grep -F "pid=$pid," >/dev/null; then
+            echo "TCP $port is occupied."
+            return 1
+        fi
+    fi
+    if ! LC_ALL=C openssl x509 -in "$cert" -noout -checkhost "$hostname" |
+        grep -F 'does match certificate' >/dev/null; then
+        echo "The certificate does not match the Cloudflare hostname."
+        return 1
+    fi
+    openssl x509 -in "$cert" -noout -checkend 0 >/dev/null || return 1
+    cert_public=$(openssl x509 -in "$cert" -pubkey -noout) || return 1
+    key_public=$(openssl pkey -in "$key" -passin pass: -pubout) || return 1
+    if [[ $cert_public != "$key_public" ]]; then
+        echo "The certificate and private key do not match."
+        return 1
+    fi
+    install -d -m 0700 "$settings" &&
+        install -m 0600 -- "$cert" "$settings/cdn-cert.pem" &&
+        install -m 0600 -- "$key" "$settings/cdn-key.pem" &&
+        install -d -m 0755 "$dropin" &&
+        printf '[Service]\nLoadCredential=cdn-cert:%s/cdn-cert.pem\nLoadCredential=cdn-key:%s/cdn-key.pem\n' \
+            "$settings" "$settings" > "$dropin/60-bond-cdn.conf" &&
+        chmod 0644 "$dropin/60-bond-cdn.conf" &&
+        printf '%s\n' "$port" > "$directory/cdn-port" &&
+        chmod 0644 "$directory/cdn-port" &&
+        systemctl daemon-reload &&
+        echo "CDN TLS listener saved. Apply with option 10."
+}
+
 while true; do
     printf '\n%s========= AETHER BOND =========%s\n' "$accent" "$reset"
     printf '\n%sMonitor%s\n' "$dim" "$reset"
@@ -386,7 +454,8 @@ while true; do
     printf '%s\n' '  [4] Install / add tunnel' '  [5] Change client destination' \
         '  [6] Show gateway pairing token' '  [7] Restart tunnel' \
         '  [8] Remove tunnel' '  [9] Add bundled IPv6 candidates' \
-        ' [10] Update installed tunnel core' ' [11] Configure MASQUE + CDN' '  [0] Exit'
+        ' [10] Update installed tunnel core' ' [11] Configure MASQUE + CDN' \
+        ' [12] Configure gateway CDN TLS listener' '  [0] Exit'
     read -rp "Select: " action || exit 0
     case $action in
         1) list_tunnels ;;
@@ -403,6 +472,7 @@ while true; do
         9) extend_ipv6_peers ;;
         10) update_tunnel_core ;;
         11) configure_hybrid ;;
+        12) configure_cdn_listener ;;
         0) exit 0 ;;
         *) echo "Invalid option." ;;
     esac

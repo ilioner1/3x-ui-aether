@@ -103,7 +103,20 @@ jobs:
           printf '11\ngateway-extra\n700\n11\nclient-extra\nwss://tun.invalid:8443/bond\n700\n0\n' |
             sudo bash bond-panel.sh > "$test_dir/hybrid-menu"
           test "$(grep -c 'Hybrid settings saved.' "$test_dir/hybrid-menu")" = 2
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 1 \
+            -subj /CN=tun.invalid -addext 'subjectAltName=DNS:tun.invalid' \
+            -out "$test_dir/cdn-cert.pem" -keyout "$test_dir/cdn-key.pem"
+          printf '12\ngateway-extra\ntun.invalid\n%s\n%s\n2053\n0\n' \
+            "$test_dir/cdn-cert.pem" "$test_dir/cdn-key.pem" |
+            sudo bash bond-panel.sh | grep -F 'CDN TLS listener saved.'
           sudo systemctl restart aether-bond-gateway-extra aether-bond-client-extra
+          for i in {1..40}; do
+            if sudo ss -Hltn 'sport = :2053' | grep -F '0.0.0.0:2053'; then break; fi
+            sleep 0.25
+          done
+          openssl s_client -connect 127.0.0.1:2053 -servername tun.invalid \
+            -CAfile "$test_dir/cdn-cert.pem" -verify_hostname tun.invalid -verify_return_error </dev/null
+
           systemctl is-active --quiet aether-bond-gateway-extra aether-bond-client-extra
           sudo env BOND_INSTANCE=cdn-test BOND_LISTEN_PORT=1082 BOND_PAIRING_TOKEN_FILE="$test_dir/named-pairing" bash install-service.sh pair-cdn wss://tun.invalid:8443/bond
           systemctl show -p ExecStart --value aether-bond-client-cdn-test | grep -F -- '--cdn-only'

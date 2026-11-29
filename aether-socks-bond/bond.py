@@ -605,17 +605,25 @@ async def gateway(args):
     elif args.cert or args.key or args.bind != "127.0.0.1":
         raise SystemExit("Provide both TLS files or bind to 127.0.0.1 behind a TLS reverse proxy.")
 
-    async with serve(
-        handler,
-        args.bind,
-        args.port,
-        ssl=tls,
-        compression=None,
-        max_size=HEADER.size + CHUNK,
-        ping_interval=10,
-        ping_timeout=6,
-    ):
+    server_options = dict(
+        compression=None, max_size=HEADER.size + CHUNK, ping_interval=10, ping_timeout=6,
+    )
+    async with contextlib.AsyncExitStack() as listeners:
+        await listeners.enter_async_context(serve(
+            handler, args.bind, args.port, ssl=tls, **server_options,
+        ))
         print(f"Gateway listening on {args.bind}:{args.port}", flush=True)
+        if getattr(args, "cdn_port", None):
+            try:
+                cdn_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                cdn_tls.minimum_version = ssl.TLSVersion.TLSv1_2
+                cdn_tls.load_cert_chain(args.cdn_cert, args.cdn_key)
+                await listeners.enter_async_context(serve(
+                    handler, "0.0.0.0", args.cdn_port, ssl=cdn_tls, **server_options,
+                ))
+                print(f"CDN TLS listening on 0.0.0.0:{args.cdn_port}", flush=True)
+            except (OSError, ValueError) as error:
+                print(f"CDN TLS listener unavailable: {error}", flush=True)
         while True:
             await asyncio.sleep(5)
             for identifier, session in list(sessions.items()):
@@ -740,6 +748,19 @@ def main():
         hybrid_settings(Path(__file__).with_name("hybrid.json"), args)
     except (OSError, ValueError, TypeError) as error:
         raise SystemExit(f"Hybrid configuration error: {error}") from error
+    if args.mode == "gateway":
+        cdn_port_file = Path(__file__).with_name("cdn-port")
+        if cdn_port_file.exists():
+            try:
+                port = int(cdn_port_file.read_text(encoding="ascii"))
+                credentials = Path(os.environ["CREDENTIALS_DIRECTORY"])
+                if port not in CDN_HTTPS_PORTS or port == args.port:
+                    raise ValueError("Choose a supported CDN HTTPS port separate from the gateway port.")
+                args.cdn_port = port
+                args.cdn_cert = credentials / "cdn-cert"
+                args.cdn_key = credentials / "cdn-key"
+            except (OSError, KeyError, ValueError) as error:
+                print(f"CDN TLS listener configuration unavailable: {error}", flush=True)
     args.secret = token()
     with contextlib.suppress(KeyboardInterrupt):
         asyncio.run(gateway(args) if args.mode == "gateway" else client(args))

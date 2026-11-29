@@ -187,26 +187,34 @@ async def verify():
     with tempfile.TemporaryDirectory() as temp:
         directory = Path(temp)
         cert, key = certificates(directory)
+        cdn_directory = directory / "cdn"
+        cdn_directory.mkdir()
+        cdn_cert, cdn_key = certificates(cdn_directory)
         endpoints = directory / "peers.txt"
         endpoints.write_text("127.0.0.1\n127.0.0.2\n127.0.0.2\n", encoding="utf-8")
         assert bond.load_endpoints(endpoints) == ["127.0.0.1", "127.0.0.2"]
         endpoints.write_text("127.0.0.1\n", encoding="utf-8")
-        with socket.socket() as probe:
+        with socket.socket() as probe, socket.socket() as cdn_probe:
             probe.bind(("0.0.0.0", 0))
+            cdn_probe.bind(("0.0.0.0", 0))
             port = probe.getsockname()[1]
+            cdn_port = cdn_probe.getsockname()[1]
         args = argparse.Namespace(bind="0.0.0.0", port=port, path="/bond", cert=cert,
                                   key=key, max_paths=2, allow_private_destinations=True,
                                   url=f"wss://localhost:{port}/bond", ca_file=cert,
-                                  endpoints=str(endpoints), probe_rate=20, secret="example_" * 8)
+                                  endpoints=str(endpoints), probe_rate=20, secret="example_" * 8,
+                                  cdn_port=cdn_port, cdn_cert=cdn_cert, cdn_key=cdn_key)
         session = bond.Session()
         gateway = asyncio.create_task(bond.gateway(args))
         jobs = [session.start(session.maintain())]
         instance = uuid.uuid4().hex
-        cdn_args = argparse.Namespace(**(vars(args) | {"cdn": True, "endpoints": None}))
+        cdn_args = argparse.Namespace(**(vars(args) | {
+            "cdn": True, "endpoints": None, "url": f"wss://localhost:{cdn_port}/bond", "ca_file": cdn_cert,
+        }))
         cdn_edges = patch.object(bond, "cloudflare_edges", return_value=["127.0.0.2"])
         cdn_edges.start()
         for path_args in (args, cdn_args):
-            jobs.append(session.start(bond.discovery(path_args, urlsplit(args.url), session, instance)))
+            jobs.append(session.start(bond.discovery(path_args, urlsplit(path_args.url), session, instance)))
         try:
             await wait_for(lambda: len(session.pool.lanes) == 2)
             async with bond.connect(args.url, ssl=ssl.create_default_context(cafile=cert), proxy=None) as denied:

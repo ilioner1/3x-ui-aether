@@ -19,26 +19,14 @@ Run `sudo bash bond-panel.sh` from the extracted directory on either host.
 
 ### Add a Cloudflare CDN path alongside MASQUE
 
-Use an orange-cloud hostname with WebSockets enabled. Send that hostname's
-`/bond` WebSocket upgrades to the same gateway process as MASQUE. Both paths
-use the same token and session. The following example uses Caddy on 8443
-and keeps the existing MASQUE gateway on 443. Use Full (strict) on the
-Cloudflare hostname and a certificate valid for the hostname on Caddy.
-
-    tun.example.com:8443 {
-        reverse_proxy /bond https://127.0.0.1:443 {
-            transport http {
-                tls_trust_pool file /etc/caddy/bond-gateway-ca.pem
-                tls_server_name 203.0.113.10
-            }
-        }
-    }
-
-Replace the server name in the proxy transport with the actual IP covered by
-the gateway certificate and install its public certificate as
-`/etc/caddy/bond-gateway-ca.pem`. If Caddy cannot provision the certificate
-automatically, configure a Cloudflare Origin CA certificate for this hostname.
-Allow the CDN port at the origin, validate Caddy and reload it.
+Use an orange-cloud hostname with WebSockets enabled. On the gateway select
+menu option 12 and enter the hostname, the local paths of its PEM certificate
+and private key, and an unused Cloudflare HTTPS port (8443 by default). The
+gateway listens on the second port using its own TLS certificate, with the
+same token and sessions as the original listener. Keep the existing MASQUE
+port and certificate. Set the Cloudflare hostname to Full (strict) and allow
+the selected CDN port at the origin. A Cloudflare Origin CA certificate is
+sufficient. Option 12 stages the settings and option 10 applies them.
 
 Use menu option 11 on the gateway and client, entering the same total path
 ceiling. On the client provide `wss://tun.example.com:8443/bond`. Apply option
