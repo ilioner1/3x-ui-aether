@@ -110,6 +110,9 @@
     "saveQr": "Lưu QR"
   },
   "menu": {
+    "panelWorkspace": "Không gian làm việc",
+    "panelAccess": "Quản trị",
+    "panelSystem": "Hệ thống",
     "theme": "Chủ đề",
     "dashboard": "Trạng thái hệ thống",
     "inbounds": "Inbound",

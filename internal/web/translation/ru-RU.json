@@ -110,6 +110,9 @@
     "saveQr": "Сохранить QR"
   },
   "menu": {
+    "panelWorkspace": "Рабочая область",
+    "panelAccess": "Администрирование",
+    "panelSystem": "Система",
     "theme": "Тема",
     "dashboard": "Дашборд",
     "inbounds": "Входящие",

@@ -110,6 +110,9 @@
     "saveQr": "QR'ı kaydet"
   },
   "menu": {
+    "panelWorkspace": "Çalışma alanı",
+    "panelAccess": "Yönetim",
+    "panelSystem": "Sistem",
     "theme": "Tema",
     "dashboard": "Genel Bakış",
     "inbounds": "Gelen Bağlantılar",

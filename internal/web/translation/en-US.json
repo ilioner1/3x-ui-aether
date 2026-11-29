@@ -110,6 +110,9 @@
     "saveQr": "Save QR"
   },
   "menu": {
+    "panelWorkspace": "Workspace",
+    "panelAccess": "Administration",
+    "panelSystem": "System",
     "theme": "Theme",
     "dashboard": "Overview",
     "inbounds": "Inbounds",

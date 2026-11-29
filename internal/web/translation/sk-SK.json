@@ -110,6 +110,9 @@
     "saveQr": "Uložiť QR kód"
   },
   "menu": {
+    "panelWorkspace": "Pracovný priestor",
+    "panelAccess": "Správa",
+    "panelSystem": "Systém",
     "theme": "Vzhľad",
     "dashboard": "Prehľad",
     "inbounds": "Vstupy",

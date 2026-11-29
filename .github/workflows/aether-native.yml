@@ -15,13 +15,15 @@ on:
       - frontend/src/pages/clients/ClientFormModal.tsx
       - frontend/src/pages/admins/AdminsPage.tsx
       - internal/web/controller/server.go
+      - 'internal/web/translation/**'
+      - 'frontend/src/layouts/**'
 permissions:
   contents: read
 concurrency:
   group: aether-native-release
   cancel-in-progress: true
 env:
-  RELEASE_TAG: v3.11.0-aether.14
+  RELEASE_TAG: v3.11.0-aether.15
 jobs:
   package:
     if: github.repository == 'ilioner1/3x-ui-aether'
