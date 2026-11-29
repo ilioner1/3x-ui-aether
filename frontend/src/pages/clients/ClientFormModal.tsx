@@ -725,7 +725,14 @@ export default function ClientFormModal({
         messageApi.error(t('somethingWentWrong'));
         return;
       }
-      const payload = { comment, totalGB, enable: values.enable };
+      const payload = {
+        comment,
+        totalGB,
+        enable: values.enable,
+        ...((client?.expiryTime ?? 0) >= 0 || values.expiryDate > 0
+          ? { expiryTime: values.expiryDate || 0 }
+          : {}),
+      };
       setSubmitting(true);
       try {
         const msg =
@@ -1007,6 +1014,13 @@ export default function ClientFormModal({
                 <FormField name="totalGB" label={t('pages.clients.totalGB')}>
                   <InputNumber min={0} max={1000000} style={{ width: '100%' }} />
                 </FormField>
+                <Form.Item label={t('pages.clients.expiryTime')} htmlFor={`${uid}-delegate-expiry`}>
+                  <DateTimePicker
+                    id={`${uid}-delegate-expiry`}
+                    value={expiryDayjs}
+                    onChange={(date) => methods.setValue('expiryDate', date?.valueOf() ?? 0)}
+                  />
+                </Form.Item>
                 <Form.Item label={t('pages.clients.enabled')} htmlFor={`${uid}-delegate-enabled`}>
                   <Switch
                     id={`${uid}-delegate-enabled`}

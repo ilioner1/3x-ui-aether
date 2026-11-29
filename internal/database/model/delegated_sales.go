@@ -14,7 +14,7 @@ type DelegatedSalesConfig struct {
 
 type DelegatedSalesOrder struct {
 	Reference string `gorm:"primaryKey;size:128"`
-	PlanID    int64   `gorm:"not null"`
+	PlanID    int64  `gorm:"not null"`
 	QuotaGiB  int64  `gorm:"column:quota_gib;not null"`
 	AdminID   int64  `gorm:"not null"`
 }

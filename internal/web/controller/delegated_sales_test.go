@@ -68,7 +68,7 @@ func TestDelegatedSalesProvisioningAndScope(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		res := call(http.MethodPost, "/delegate-sales/v1/orders", secret, body)
 		if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"quotaGiB":150`) ||
-			!strings.Contains(res.Body.String(), "/base/delegate/?account=sale-") ||
+			!strings.Contains(res.Body.String(), "/base/admin/?account=sale-") ||
 			strings.Contains(res.Body.String(), "test-password") {
 			t.Fatalf("order attempt %d: %d %s", i, res.Code, res.Body.String())
 		}

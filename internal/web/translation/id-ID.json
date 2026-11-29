@@ -110,6 +110,9 @@
     "saveQr": "Simpan QR"
   },
   "menu": {
+    "panelWorkspace": "Ruang kerja",
+    "panelAccess": "Administrasi",
+    "panelSystem": "Sistem",
     "theme": "Tema",
     "dashboard": "Ikhtisar",
     "inbounds": "Inbound",

@@ -1,7 +1,7 @@
 name: Aether native Linux release
 on:
   push:
-    branches: [feat/aether-outbound]
+    branches: [feat/aether-outbound, feat/admin-panel-refresh]
     paths:
       - .github/workflows/aether-native.yml
       - install.sh
@@ -15,13 +15,15 @@ on:
       - frontend/src/pages/clients/ClientFormModal.tsx
       - frontend/src/pages/admins/AdminsPage.tsx
       - internal/web/controller/server.go
+      - 'internal/web/translation/**'
+      - 'frontend/src/layouts/**'
 permissions:
   contents: read
 concurrency:
   group: aether-native-release
   cancel-in-progress: true
 env:
-  RELEASE_TAG: v3.11.0-aether.13
+  RELEASE_TAG: v3.11.0-aether.16
 jobs:
   package:
     if: github.repository == 'ilioner1/3x-ui-aether'
@@ -58,7 +60,8 @@ jobs:
           npm --prefix frontend run typecheck
           go test ./internal/sub -run TestSubService_InfoNode
           (cd frontend && npx vitest run --project components src/test/outbound-form-modal.test.tsx src/test/outbounds-loopback-index.test.tsx -t Aether)
-          (cd frontend && npx vitest run --project unit src/test/aether-outbound.test.ts)
+          (cd frontend && npx vitest run --project unit src/test/aether-outbound.test.ts src/test/size-formatter.test.ts)
+          go test ./internal/web/service -run '^TestNetworkRate' -count=1
           go test ./internal/aether ./internal/util/link
           go test ./internal/database -run TestMigrationModelsMatchPanelModels -count=1
           npm --prefix frontend run build
@@ -83,7 +86,7 @@ jobs:
           package_dir="$PWD/packages"
           if [[ "${{ matrix.arch }}" == amd64 ]]; then
             installer="$RUNNER_TEMP/install-aether-previous.sh"
-            curl -fsSL --retry 3 https://raw.githubusercontent.com/ilioner1/3x-ui-aether/v3.11.0-aether.12/install.sh -o "$installer"
+            curl -fsSL --retry 3 https://raw.githubusercontent.com/ilioner1/3x-ui-aether/v3.11.0-aether.13/install.sh -o "$installer"
             package_dir=""
           fi
           if ! sudo env XUI_AETHER_PACKAGE_DIR="$package_dir" XUI_NONINTERACTIVE=1 XUI_PANEL_PORT=20953 XUI_SSL_MODE=none XUI_ENABLE_FAIL2BAN=false bash "$installer" >"$RUNNER_TEMP/aether-install.log" 2>&1; then

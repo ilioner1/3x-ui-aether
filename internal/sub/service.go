@@ -71,6 +71,7 @@ type SubService struct {
 	// doesn't own its row (multi-inbound subscriptions). Filled in
 	// getInboundsBySubId; reset per request in PrepareForRequest.
 	statsByEmail map[string]xray.ClientTraffic
+	adminClients map[string]bool
 	// clientsByInbound caches clients resolved for this request keyed by
 	// inbound id then email, so the per-protocol link generators look a client
 	// up without re-parsing the inbound's settings JSON per link.
@@ -144,6 +145,7 @@ func (s *SubService) PrepareForRequest(host string) {
 	s.address = host
 	s.usageShown = map[string]bool{}
 	s.statsByEmail = map[string]xray.ClientTraffic{}
+	s.adminClients = nil
 	s.clientsByInbound = map[int]map[string]model.Client{}
 	s.fullyPrimedInbounds = map[int]bool{}
 	s.settingsByInbound = map[int]map[string]any{}
@@ -685,7 +687,14 @@ func (s *SubService) getSubs(subId string) ([]string, []string, int64, xray.Clie
 	traffic, lastOnline := s.AggregateTrafficByEmails(uniqueEmails)
 	traffic.Enable = hasEnabledClient
 
-	if mode, remark := s.resolveInfoNodeRemark(subId, uniqueEmails, traffic, len(result) > 0); mode != infoNodeNone {
+	if names := s.subscriptionStatusNames(uniqueEmails, traffic); len(names) > 0 {
+		nodes := make([]string, 0, len(names))
+		for i, name := range names {
+			nodes = append(nodes, fmt.Sprintf("socks://%s:%d#%s", infoPlaceholderAddress, i+1,
+				strings.ReplaceAll(url.QueryEscape(name), "+", "%20")))
+		}
+		result = append(nodes, result...)
+	} else if mode, remark := s.resolveInfoNodeRemark(subId, uniqueEmails, traffic, len(result) > 0); mode != infoNodeNone {
 		dummyLink := fmt.Sprintf("socks://127.0.0.1:1080#%s", strings.ReplaceAll(url.QueryEscape(remark), "+", "%20"))
 		if mode == infoNodeExpired || mode == infoNodeDepleted {
 			return []string{dummyLink}, emails, lastOnline, traffic, nil
@@ -2688,6 +2697,9 @@ func cloneStringMap(source map[string]string) map[string]string {
 // name-only part on displays); with no template it falls back to the inbound
 // remark, extra and email joined by "-".
 func (s *SubService) genRemark(inbound *model.Inbound, email string, extra string, transport string) string {
+	if s.isAdminClient(email) || (s.subscriptionBody && s.remarkTemplate == service.DefaultRemarkTemplate) {
+		return compactConfigLabel(inbound, extra)
+	}
 	if s.remarkTemplate != "" {
 		return s.genTemplatedRemark(inbound, s.lookupClient(inbound, email), extra, transport)
 	}

@@ -25,6 +25,7 @@ import { EditOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons';
 
 import { selectTagRender } from '@/components/form';
 import AppSidebar from '@/layouts/AppSidebar';
+import PanelTopbar from '@/layouts/PanelTopbar';
 import { useTheme } from '@/hooks/useTheme';
 import { HttpUtil, SizeFormatter } from '@/utils';
 import SalesPlans from './SalesPlans';
@@ -170,6 +171,7 @@ export default function AdminsPage() {
       <Layout className={`groups-page${isDark ? ' is-dark' : ''}${isUltra ? ' is-ultra' : ''}`}>
         <AppSidebar />
         <Layout className="content-shell">
+          <PanelTopbar />
           <Layout.Content className="content-area">
             <Space orientation="vertical" size="large" style={{ width: '100%' }}>
               {data.isError && <Result status="error" title={data.error.message} />}
@@ -240,7 +242,7 @@ export default function AdminsPage() {
                             <Typography.Text
                               copyable={{
                                 text: new URL(
-                                  `${base}delegate/?account=${encodeURIComponent(item.username)}`,
+                                  `${base}admin/?account=${encodeURIComponent(item.username)}`,
                                   window.location.origin,
                                 ).href,
                               }}

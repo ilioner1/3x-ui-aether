@@ -52,7 +52,7 @@ def post(web, path, csrf_page, fields):
         return response.read().decode()
 
 master = browser()
-logged_in = post(master, "/login", get(master, "/delegate/"), {
+logged_in = post(master, "/login", get(master, "/admin/"), {
     "username": os.environ["XUI_USERNAME"], "password": os.environ["XUI_PASSWORD"],
 })
 if not json.loads(logged_in)["success"]:
@@ -68,23 +68,23 @@ admin_page = post(master, "/panel/delegated-admins/account", admin_page, {
 })
 
 delegate = browser()
-match = re.search(r'href="([^"]*/delegate/\?account=smoke-delegate)"', admin_page)
+match = re.search(r'href="([^"]*/admin/\?account=smoke-delegate)"', admin_page)
 if not match:
     raise RuntimeError("New admin has no personal login link")
 with delegate.open(urllib.parse.urljoin(root + "/", match.group(1)), timeout=30) as response:
     login_page = response.read().decode()
 if 'name="x-ui-role" content="delegate"' not in login_page:
     raise RuntimeError("Personal login link did not serve the delegated x-ui login")
-login = post(delegate, "/delegate/login", login_page, {"username": "smoke-delegate", "password": password})
+login = post(delegate, "/admin/login", login_page, {"username": "smoke-delegate", "password": password})
 if not json.loads(login)["success"]:
     raise RuntimeError("Delegate login failed")
-shell = get(delegate, "/delegate/panel/clients")
+shell = get(delegate, "/admin/panel/clients")
 if 'name="x-ui-role" content="delegate"' not in shell:
     raise RuntimeError("Delegate clients did not serve the restricted x-ui shell")
-token = json.loads(get(delegate, "/delegate/api/csrf-token"))["obj"]
+token = json.loads(get(delegate, "/admin/api/csrf-token"))["obj"]
 
 def client_write(path, fields):
-    request = urllib.request.Request(root + "/delegate/api/clients/" + path, data=json.dumps(fields).encode(), headers={
+    request = urllib.request.Request(root + "/admin/api/clients/" + path, data=json.dumps(fields).encode(), headers={
         "Content-Type": "application/json", "X-CSRF-Token": token,
     })
     with delegate.open(request, timeout=40) as response:
@@ -97,8 +97,9 @@ rejected = client_write("add", {
 if rejected["success"]:
     raise RuntimeError("Mixed granted and ungranted inbounds were accepted")
 
+expiry = int((time.time() + 8 * 86400) * 1000)
 created = client_write("add", {
-    "client": {"comment": "delegated-live-client", "enable": True},
+    "client": {"comment": "delegated-live-client", "enable": True, "expiryTime": expiry},
     "inboundIds": assigned,
 })
 if not created["success"] or not created["obj"].get("subscriptionUrl"):
@@ -111,19 +112,30 @@ if "vless://" not in subscription:
 ports = {urllib.parse.urlsplit(line).port for line in subscription.splitlines() if line.startswith("vless://")}
 if ports != {port, second_inbound["port"]}:
     raise RuntimeError("Subscription did not contain exactly the two granted inbounds")
+links = subscription.splitlines()
+info = [urllib.parse.urlsplit(link) for link in links[:2]]
+if [(link.scheme, link.hostname, link.port) for link in info] != [
+    ("socks", "192.0.2.1", 1), ("socks", "192.0.2.1", 2),
+]:
+    raise RuntimeError("Subscription does not start with two inert status entries")
+if any("reseller-" in urllib.parse.unquote(urllib.parse.urlsplit(link).fragment) for link in links):
+    raise RuntimeError("Subscription exposes the long internal client name")
 print("Delegated subscription loaded with both granted inbounds", flush=True)
 with sqlite3.connect("/etc/x-ui/x-ui.db", timeout=10) as db:
     owner = db.execute("SELECT id FROM delegated_admins WHERE username = 'smoke-delegate'").fetchone()[0]
-    (email,) = db.execute(
-        "SELECT c.email FROM delegated_clients d JOIN clients c ON c.id = d.client_id WHERE d.admin_id = ?",
+    email, saved_expiry = db.execute(
+        "SELECT c.email, c.expiry_time FROM delegated_clients d JOIN clients c ON c.id = d.client_id WHERE d.admin_id = ?",
         (owner,),
     ).fetchone()
-if not client_write("update/" + email, {"totalGB": 1 << 29})["success"]:
-    raise RuntimeError("Delegate client quota write failed")
+    if not email.startswith("admin-") or saved_expiry != expiry:
+        raise RuntimeError("Delegate could not set a client expiration at creation")
+new_expiry = expiry + 86400 * 1000
+if not client_write("update/" + email, {"totalGB": 1 << 29, "expiryTime": new_expiry})["success"]:
+    raise RuntimeError("Delegate client quota or expiration write failed")
 with sqlite3.connect("/etc/x-ui/x-ui.db", timeout=10) as db:
-    client_quota = db.execute("SELECT total_gb FROM clients WHERE email = ?", (email,)).fetchone()[0]
-    if client_quota != 1 << 29:
-        raise RuntimeError("Delegate could not edit its own client's quota")
+    client_quota, saved_expiry = db.execute("SELECT total_gb, expiry_time FROM clients WHERE email = ?", (email,)).fetchone()
+    if client_quota != 1 << 29 or saved_expiry != new_expiry:
+        raise RuntimeError("Delegate could not edit its own client's quota and expiration")
 exported = next(
     link for link in helpers["exported_links"](api("/inbounds/allLinks", "GET"))
     if link.port == port

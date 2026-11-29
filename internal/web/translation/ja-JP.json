@@ -110,6 +110,9 @@
     "saveQr": "QR を保存"
   },
   "menu": {
+    "panelWorkspace": "ワークスペース",
+    "panelAccess": "管理",
+    "panelSystem": "システム",
     "theme": "テーマ",
     "dashboard": "ダッシュボード",
     "inbounds": "インバウンド",

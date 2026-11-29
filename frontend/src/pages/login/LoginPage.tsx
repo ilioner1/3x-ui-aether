@@ -30,6 +30,7 @@ import { setMessageInstance } from '@/utils/messageBus';
 import SponsorSlot from '@/components/sponsor/SponsorSlot';
 import { pauseAnimationsUntilLeave, useTheme } from '@/hooks/useTheme';
 import { LoginFormSchema, TwoFactorCodeSchema, type LoginFormValues } from '@/schemas/login';
+import '@/styles/panel-design.css';
 import './LoginPage.css';
 
 const HEADLINE_INTERVAL_MS = 2000;
@@ -88,9 +89,9 @@ export default function LoginPage() {
   const onSubmit = useCallback(async (values: LoginForm) => {
     setSubmitting(true);
     try {
-      const msg = await HttpUtil.post(isDelegatedPanel ? '/delegate/login' : '/login', values);
+      const msg = await HttpUtil.post(isDelegatedPanel ? '/admin/login' : '/login', values);
       if (msg.success)
-        window.location.href = basePath + (isDelegatedPanel ? 'delegate/panel/' : 'panel/');
+        window.location.href = basePath + (isDelegatedPanel ? 'admin/panel/' : 'panel/');
     } finally {
       setSubmitting(false);
     }

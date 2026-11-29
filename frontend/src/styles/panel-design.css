@@ -1,0 +1,126 @@
+.content-shell,
+.login-app {
+  --panel-bg: #f7f7f8;
+  --panel-surface: #fff;
+  --panel-line: #e5e5e7;
+  --panel-muted: #63636d;
+}
+
+.is-dark .content-shell,
+.login-app.is-dark {
+  --panel-bg: #09090b;
+  --panel-surface: #111113;
+  --panel-line: #27272a;
+  --panel-muted: #a1a1aa;
+}
+
+.is-ultra .content-shell,
+.login-app.is-ultra {
+  --panel-bg: #000;
+  --panel-surface: #101013;
+}
+
+.ant-layout > .ant-layout.content-shell {
+  min-width: 0;
+  background: var(--panel-bg);
+}
+
+.content-shell > .content-area {
+  width: 100%;
+  max-width: 1560px;
+  margin-inline: auto;
+}
+
+.panel-topbar {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 11;
+  color: var(--ant-color-text);
+  background: var(--panel-surface);
+  border-block-end: 1px solid var(--panel-line);
+}
+
+.panel-topbar-inner {
+  min-height: 64px;
+  max-width: 1560px;
+  padding-inline: 24px;
+  margin-inline: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.panel-topbar h1 {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 670;
+  line-height: 1.3;
+  letter-spacing: -0.025em;
+}
+
+.panel-topbar-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.panel-topbar .panel-topbar-search {
+  border-radius: 8px;
+  background: var(--panel-bg);
+  border-color: var(--panel-line);
+  color: var(--panel-muted);
+  font-size: 12px;
+}
+
+.panel-topbar kbd {
+  background: var(--panel-surface);
+  border: 1px solid var(--panel-line);
+  border-radius: 4px;
+  font: inherit;
+  padding: 1px 4px;
+  margin-inline-start: 14px;
+}
+
+.content-shell .ant-card {
+  background: var(--panel-surface);
+  border: 1px solid var(--panel-line);
+  border-radius: 12px;
+  box-shadow: 0 1px 2px #15151b08;
+}
+
+.content-shell .ant-card:hover {
+  box-shadow: 0 1px 2px #15151b08;
+}
+
+.content-shell .ant-card-head {
+  border-block-end-color: var(--panel-line);
+  letter-spacing: -0.01em;
+}
+
+.content-shell .ant-table-wrapper .ant-table-thead > tr > th {
+  font-size: 12px;
+  font-weight: 620;
+  color: var(--panel-muted);
+  background: var(--panel-bg);
+}
+
+.login-app .login-content {
+  background: var(--panel-bg);
+}
+
+@media (max-width: 768px) {
+  .panel-topbar-inner {
+    min-height: 58px;
+    padding-inline: 62px 12px;
+  }
+
+  .panel-topbar h1 {
+    font-size: 16px;
+  }
+  .panel-topbar .panel-topbar-search > span:not(.ant-btn-icon),
+  .panel-topbar kbd {
+    display: none;
+  }
+}

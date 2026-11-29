@@ -76,11 +76,14 @@ type delegatedView struct {
 
 func (a *delegatedController) register(g *gin.RouterGroup) {
 	csrf := middleware.CSRFMiddleware(getRemoteIp)
-	root := g.Group("/delegate")
-	root.GET("/", a.portal)
-	root.POST("/login", middleware.MaxBodyBytes(16<<10), csrf, a.login)
-	root.POST("/logout", middleware.MaxBodyBytes(16<<10), csrf, a.logout)
-	a.registerPanel(root, csrf)
+	// Retain the legacy endpoints so saved admin links can still reach the panel.
+	for _, prefix := range []string{"/admin", "/delegate"} {
+		root := g.Group(prefix)
+		root.GET("/", a.portal)
+		root.POST("/login", middleware.MaxBodyBytes(16<<10), csrf, a.login)
+		root.POST("/logout", middleware.MaxBodyBytes(16<<10), csrf, a.logout)
+		a.registerPanel(root, csrf)
+	}
 	master := g.Group("/panel")
 	master.Use(a.checkLogin, csrf)
 	master.GET("/delegated-admins", a.admins)
@@ -178,7 +181,7 @@ func (a *delegatedController) logout(c *gin.Context) {
 		c.Status(http.StatusInternalServerError)
 		return
 	}
-	c.Redirect(http.StatusSeeOther, c.GetString("base_path")+"delegate/")
+	c.Redirect(http.StatusSeeOther, c.GetString("base_path")+"admin/")
 }
 
 func scopedDelegatedClients(db *gorm.DB, adminID int64) *gorm.DB {
@@ -216,7 +219,7 @@ func (a *delegatedController) portal(c *gin.Context) {
 		serveDistPage(c, "login.html")
 		return
 	}
-	c.Redirect(http.StatusSeeOther, c.GetString("base_path")+"delegate/panel/")
+	c.Redirect(http.StatusSeeOther, c.GetString("base_path")+"admin/panel/")
 }
 
 func allowedDelegatedInbounds(db *gorm.DB, groupID int64) *gorm.DB {
@@ -225,7 +228,7 @@ func allowedDelegatedInbounds(db *gorm.DB, groupID int64) *gorm.DB {
 		Where("g.group_id = ? AND inbounds.enable = ?", groupID, true)
 }
 
-func (a *delegatedController) addOwnedClient(admin model.DelegatedAdmin, inboundIDs []int, label string, quota int64, enable bool) (string, error) {
+func (a *delegatedController) addOwnedClient(admin model.DelegatedAdmin, inboundIDs []int, label string, quota int64, expiryTime int64, enable bool) (string, error) {
 	inboundIDs = slices.Compact(slices.Sorted(slices.Values(inboundIDs)))
 	if len(inboundIDs) == 0 || len(inboundIDs) > maxDelegatedInbounds {
 		return "", errors.New("select up to 500 assigned inbounds")
@@ -234,7 +237,7 @@ func (a *delegatedController) addOwnedClient(admin model.DelegatedAdmin, inbound
 	owner := model.DelegatedClient{
 		AdminID:      admin.ID,
 		Label:        label,
-		InitialEmail: fmt.Sprintf("reseller-%d-%s", admin.ID, uuid.NewString()),
+		InitialEmail: "admin-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16],
 	}
 	err := db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("enabled = ? AND session_epoch = ?", true, admin.SessionEpoch).
@@ -257,7 +260,7 @@ func (a *delegatedController) addOwnedClient(admin model.DelegatedAdmin, inbound
 		return "", err
 	}
 	payload := service.ClientCreatePayload{
-		Client:     model.Client{Email: owner.InitialEmail, Enable: enable, Comment: label, TotalGB: quota},
+		Client:     model.Client{Email: owner.InitialEmail, Enable: enable, Comment: label, TotalGB: quota, ExpiryTime: expiryTime},
 		InboundIds: inboundIDs,
 	}
 	restart, createErr := a.clients.Create(&a.inbounds, &payload)

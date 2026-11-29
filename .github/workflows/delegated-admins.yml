@@ -1,5 +1,12 @@
 name: Delegated admins
 on:
+  pull_request:
+    branches: [feat/aether-outbound]
+    paths:
+      - 'frontend/**'
+      - 'internal/sub/**'
+      - 'internal/web/controller/delegated*'
+      - '.github/workflows/delegated-admins.yml'
   push:
     branches: [feat/aether-outbound]
     paths:
@@ -39,3 +46,5 @@ jobs:
         env:
           XUI_DB_TYPE: ${{ matrix.database }}
           XUI_DB_DSN: postgres://postgres:delegated-test@127.0.0.1:5432/xui?sslmode=disable
+      - if: matrix.database == 'sqlite'
+        run: go test ./internal/sub -run 'Test(SubService_InfoNode|CompactSubscription)' -v -count=1 -timeout=5m

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"slices"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -36,8 +37,17 @@ func (a *delegatedController) registerPanel(root *gin.RouterGroup, csrf gin.Hand
 }
 
 func (a *delegatedController) panel(c *gin.Context) {
+	base := c.GetString("base_path")
 	if _, ok := a.current(c); !ok {
-		c.Redirect(http.StatusTemporaryRedirect, c.GetString("base_path")+"delegate/")
+		c.Redirect(http.StatusTemporaryRedirect, base+"admin/")
+		return
+	}
+	if suffix, legacy := strings.CutPrefix(c.Request.URL.Path, base+"delegate/panel"); legacy {
+		target := base + "admin/panel" + suffix
+		if query := c.Request.URL.RawQuery; query != "" {
+			target += "?" + query
+		}
+		c.Redirect(http.StatusTemporaryRedirect, target)
 		return
 	}
 	c.Set("delegated_panel", true)
@@ -218,21 +228,24 @@ func (a *delegatedController) panelDefaults(c *gin.Context) {
 const (
 	maxDelegatedClientQuota = 1_000_000 * delegateGiB
 	maxDelegatedInbounds    = 500
+	maxDelegatedExpiry      = 253402300799999 // 9999-12-31 in Unix milliseconds.
 )
 
 func (a *delegatedController) panelCreateClient(c *gin.Context) {
 	var body struct {
 		Client struct {
-			Email   string `json:"email"`
-			Comment string `json:"comment"`
-			TotalGB int64  `json:"totalGB"`
-			Enable  bool   `json:"enable"`
+			Email      string `json:"email"`
+			Comment    string `json:"comment"`
+			TotalGB    int64  `json:"totalGB"`
+			ExpiryTime int64  `json:"expiryTime"`
+			Enable     bool   `json:"enable"`
 		} `json:"client"`
 		InboundIDs []int `json:"inboundIds"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil || len(body.InboundIDs) == 0 ||
-		body.Client.TotalGB < 0 || body.Client.TotalGB > maxDelegatedClientQuota {
-		pureJsonMsg(c, http.StatusBadRequest, false, "Select at least one inbound and enter a valid client quota.")
+		body.Client.TotalGB < 0 || body.Client.TotalGB > maxDelegatedClientQuota ||
+		body.Client.ExpiryTime < 0 || body.Client.ExpiryTime > maxDelegatedExpiry {
+		pureJsonMsg(c, http.StatusBadRequest, false, "Select at least one inbound and enter a valid quota and expiration date.")
 		return
 	}
 	label := delegateName(body.Client.Comment, 100)
@@ -243,7 +256,7 @@ func (a *delegatedController) panelCreateClient(c *gin.Context) {
 		pureJsonMsg(c, http.StatusBadRequest, false, "Enter a client name.")
 		return
 	}
-	subID, err := a.addOwnedClient(panelDelegate(c), body.InboundIDs, label, body.Client.TotalGB, body.Client.Enable)
+	subID, err := a.addOwnedClient(panelDelegate(c), body.InboundIDs, label, body.Client.TotalGB, body.Client.ExpiryTime, body.Client.Enable)
 	if err != nil {
 		jsonObj(c, nil, err)
 		return
@@ -266,14 +279,16 @@ func (a *delegatedController) panelUpdateClient(c *gin.Context) {
 		return
 	}
 	var body struct {
-		Enable  *bool   `json:"enable,omitempty"`
-		TotalGB *int64  `json:"totalGB,omitempty"`
-		Comment *string `json:"comment,omitempty"`
+		Enable     *bool   `json:"enable,omitempty"`
+		TotalGB    *int64  `json:"totalGB,omitempty"`
+		ExpiryTime *int64  `json:"expiryTime,omitempty"`
+		Comment    *string `json:"comment,omitempty"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil ||
 		(body.TotalGB != nil && (*body.TotalGB < 0 || *body.TotalGB > maxDelegatedClientQuota)) ||
-		(body.Comment != nil && len(*body.Comment) > 100) {
-		pureJsonMsg(c, http.StatusBadRequest, false, "Invalid client name or quota.")
+		(body.Comment != nil && len(*body.Comment) > 100) ||
+		(body.ExpiryTime != nil && (*body.ExpiryTime < 0 || *body.ExpiryTime > maxDelegatedExpiry)) {
+		pureJsonMsg(c, http.StatusBadRequest, false, "Invalid client name, quota or expiration date.")
 		return
 	}
 	payload, err := json.Marshal(body)

@@ -110,6 +110,9 @@
     "saveQr": "Guardar QR"
   },
   "menu": {
+    "panelWorkspace": "Espacio de trabajo",
+    "panelAccess": "Administración",
+    "panelSystem": "Sistema",
     "theme": "Tema",
     "dashboard": "Estado del Sistema",
     "inbounds": "Entradas",
