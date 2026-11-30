@@ -1,7 +1,5 @@
 name: Aether SOCKS Bond CI
 on:
-  push:
-    branches: [aether-socks-bond]
   pull_request:
     paths:
       - 'aether-socks-bond/**'
@@ -32,7 +30,7 @@ jobs:
               assert archive.testzip() is None
               names = {
                   "aether-socks-bond/" + name
-                  for name in ("README.md", "bond.py", "requirements.txt", "endpoints.example.txt", "install-service.sh", "aether_transport.py", "peers-masque.txt", "peers-wireguard.txt", "update-bond.py", "bond-panel.sh")
+                  for name in ("README.md", "bond.py", "requirements.txt", "endpoints.example.txt", "install-service.sh", "aether_transport.py", "peers-masque.txt", "peers-wireguard.txt")
               }
               assert set(archive.namelist()) == names
               for name in names:
@@ -47,7 +45,6 @@ jobs:
         run: |
           cd aether-socks-bond
           bash -n install-service.sh
-          bash -n bond-panel.sh
           test_dir=$(mktemp -d)
           chmod 700 "$test_dir"
           (umask 077; openssl rand -hex 32 > "$test_dir/token")
@@ -68,7 +65,6 @@ jobs:
             return 1
           }
           wait_path
-          printf '10\ngateway\n0\n' | sudo bash bond-panel.sh | grep -F 'aether-bond-gateway.service: no files need updating.'
           old_pid=$(systemctl show -p MainPID --value aether-bond-gateway)
           sudo kill -KILL "$old_pid"
           for i in {1..40}; do

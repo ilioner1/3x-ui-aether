@@ -4,10 +4,7 @@ umask 077
 
 usage() {
     echo "Usage: sudo bash install-service.sh gateway CERT KEY"
-    echo "       sudo bash install-service.sh gateway-ip PUBLIC_IPV4"
     echo "       sudo bash install-service.sh gateway --behind-proxy"
-    echo "       sudo bash install-service.sh pairing-token [NAME]"
-    echo "       sudo bash install-service.sh pair [GATEWAY_IP]"
     echo "       sudo bash install-service.sh client WSS_URL [CA_FILE|-] [ENDPOINTS_FILE]"
     echo "       sudo bash install-service.sh client-masque WSS_URL CA_FILE|- [PEER_FILE]"
     echo "       sudo bash install-service.sh client-wireguard WSS_URL CA_FILE|- [PEER_FILE]"
@@ -20,134 +17,14 @@ fi
 
 role=${1:-}
 source_dir=$(cd -- "$(dirname -- "$0")" && pwd)
-instance=${BOND_INSTANCE:-}
-listen_override=${BOND_LISTEN_PORT:-}
-if [[ $role == pairing-token && $# -eq 2 ]]; then
-    instance=$2
-fi
-if [[ -n $instance && ! $instance =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]; then
-    echo "Invalid tunnel name." >&2
-    exit 2
-fi
-if [[ -n $listen_override ]] &&
-    { [[ ! $listen_override =~ ^[1-9][0-9]{0,4}$ ]] || (( listen_override > 65535 )); }; then
-    echo "Invalid TCP port." >&2
-    exit 2
-fi
-suffix=${instance:+-$instance}
-if [[ $role == pairing-token && $# -le 2 ]]; then
-    gateway_dir=/etc/aether-bond/gateway$suffix
-    if [[ ! -s $gateway_dir/token || ! -s $gateway_dir/gateway-cert.pem ]]; then
-        echo "Install the gateway with its TLS certificate before generating a pairing token." >&2
-        exit 1
-    fi
-    openssl x509 -in "$gateway_dir/gateway-cert.pem" -checkend 0 -noout >/dev/null
-    python3 - "$gateway_dir" <<'PY'
-import base64
-import json
-import sys
-from pathlib import Path
-
-directory = Path(sys.argv[1])
-payload = {
-    "token": (directory / "token").read_text(encoding="ascii").strip(),
-    "certificate": (directory / "gateway-cert.pem").read_text(encoding="ascii"),
-}
-port_file = directory / "port"
-if port_file.exists():
-    payload["port"] = int(port_file.read_text(encoding="ascii"))
-host_file = directory / "gateway-ip"
-if host_file.exists():
-    payload["host"] = host_file.read_text(encoding="ascii").strip()
-print("bond1." + base64.urlsafe_b64encode(json.dumps(payload).encode("ascii")).decode("ascii").rstrip("="))
-PY
-    exit
-fi
-if [[ $role == pair && $# -le 2 ]]; then
-    pairing_dir=$(mktemp -d)
-    trap 'rm -rf -- "$pairing_dir"' EXIT
-    if [[ -n ${BOND_PAIRING_TOKEN_FILE:-} ]]; then
-        pairing_token=$(<"$BOND_PAIRING_TOKEN_FILE")
-    else
-        read -rsp 'Pairing token: ' pairing_token </dev/tty
-        echo >&2
-    fi
-    if ! gateway_pair=$(printf '%s\n' "$pairing_token" | python3 -c '
-import base64
-import ipaddress
-import json
-import re
-import sys
-from pathlib import Path
-
-try:
-    directory = Path(sys.argv[2])
-    token = sys.stdin.readline(32769).strip()
-    if len(token) > 32768 or not token.startswith("bond1."):
-        raise ValueError
-    data = token[6:]
-    payload = json.loads(base64.b64decode(data + "=" * (-len(data) % 4), altchars=b"-_", validate=True))
-    address = ipaddress.ip_address(sys.argv[1] or payload["host"])
-    if "%" in str(address):
-        raise ValueError
-    secret, certificate = payload["token"], payload["certificate"]
-    port = payload.get("port", 443)
-    if type(port) is not int or not 1 <= port <= 65535:
-        raise ValueError
-    if not re.fullmatch(r"[A-Za-z0-9_-]{32,}", secret):
-        raise ValueError
-    if not certificate.startswith("-----BEGIN CERTIFICATE-----"):
-        raise ValueError
-    (directory / "token").write_text(secret + "\n", encoding="ascii")
-    (directory / "ca.pem").write_text(certificate, encoding="ascii")
-except (ValueError, AttributeError, KeyError, TypeError):
-    sys.exit("Invalid gateway IP or pairing token. Older tokens require the gateway IP.")
-host = f"[{address}]" if address.version == 6 else str(address)
-url = f"wss://{host}:{port}/bond" if port != 443 else f"wss://{host}/bond"
-print(address, url)
-' "${2:-}" "$pairing_dir"); then
-        exit 2
-    fi
-    unset pairing_token
-    read -r gateway_ip gateway_url <<< "$gateway_pair"
-    openssl verify -partial_chain -trusted "$pairing_dir/ca.pem" \
-        -verify_ip "$gateway_ip" "$pairing_dir/ca.pem" >/dev/null
-    BOND_TOKEN_FILE="$pairing_dir/token" bash "$source_dir/install-service.sh" \
-        client-masque "$gateway_url" "$pairing_dir/ca.pem"
-    exit
-fi
-if [[ $role == gateway-ip && $# -eq 2 ]]; then
-    gateway_ip=$(python3 -c 'import ipaddress,sys; print(ipaddress.IPv4Address(sys.argv[1]))' "$2") || exit 2
-    temporary_tls=$(mktemp -d)
-    trap 'rm -rf -- "$temporary_tls"' EXIT
-    gateway_dir=/etc/aether-bond/gateway$suffix
-    if [[ -r $gateway_dir/gateway-cert.pem && -r $gateway_dir/gateway-key.pem ]] &&
-        openssl verify -partial_chain -trusted "$gateway_dir/gateway-cert.pem" \
-            -verify_ip "$gateway_ip" "$gateway_dir/gateway-cert.pem" >/dev/null 2>&1; then
-        cp -- "$gateway_dir/gateway-cert.pem" "$temporary_tls/cert.pem"
-        cp -- "$gateway_dir/gateway-key.pem" "$temporary_tls/key.pem"
-    else
-        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 365 \
-            -subj "/CN=$gateway_ip" -addext "subjectAltName=IP:$gateway_ip" \
-            -keyout "$temporary_tls/key.pem" -out "$temporary_tls/cert.pem"
-    fi
-    if [[ ! -s $gateway_dir/token && -z ${BOND_TOKEN_FILE:-} ]]; then
-        openssl rand -hex 32 > "$temporary_tls/token"
-        export BOND_TOKEN_FILE="$temporary_tls/token"
-    fi
-    bash "$source_dir/install-service.sh" gateway "$temporary_tls/cert.pem" "$temporary_tls/key.pem"
-    printf '%s\n' "$gateway_ip" > "$gateway_dir/gateway-ip"
-    exit
-fi
 cert= key= ca= endpoints= capabilities= warp_mode= aether_binary=
-wss_url_pattern='^wss://(\[[A-Fa-f0-9:]+\](:[0-9]+)?|[A-Za-z0-9.:-]+)/[A-Za-z0-9/_-]+$'
 case "$role" in
     gateway)
         if [[ $# -eq 2 && $2 == --behind-proxy ]]; then
             listen_port=8443
             args='gateway --max-paths 500'
         elif [[ $# -eq 3 && -r $2 && -r $3 ]]; then
-            listen_port=${listen_override:-443}
+            listen_port=443
             cert=$2
             key=$3
             openssl x509 -in "$cert" -noout -checkend 0
@@ -158,7 +35,7 @@ case "$role" in
                 exit 1
             fi
             capabilities=$'AmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE'
-            args="gateway --bind 0.0.0.0 --port $listen_port --cert %d/gateway-cert --key %d/gateway-key --max-paths 500"
+            args='gateway --bind 0.0.0.0 --port 443 --cert %d/gateway-cert --key %d/gateway-key --max-paths 500'
         else
             usage
             exit 2
@@ -170,12 +47,12 @@ case "$role" in
             client-wireguard) warp_mode=wireguard ;;
         esac
         role=client
-        if (( $# < 2 || $# > 4 )) || [[ ! $2 =~ $wss_url_pattern ]]; then
+        if (( $# < 2 || $# > 4 )) || [[ ! $2 =~ ^wss://[A-Za-z0-9.:-]+/[A-Za-z0-9/_-]+$ ]]; then
             usage
             exit 2
         fi
-        listen_port=${listen_override:-1080}
-        args="client --url $2 --socks-port $listen_port --max-paths 500"
+        listen_port=1080
+        args="client --url $2 --socks-port 1080 --max-paths 500"
         if [[ -n ${3:-} && $3 != - ]]; then
             openssl x509 -in "$3" -noout
             ca=$3
@@ -191,7 +68,7 @@ case "$role" in
                 echo "Aether core not found. Set XUI_AETHER_BINARY to the executable from your x-ui Aether installation." >&2
                 exit 1
             fi
-            args+=" --aether-bin /opt/aether-bond/client$suffix/aether --aether-mode $warp_mode --aether-state /var/lib/aether-bond-client$suffix"
+            args+=" --aether-bin /opt/aether-bond/client/aether --aether-mode $warp_mode --aether-state /var/lib/aether-bond-client"
         fi
         ;;
     *)
@@ -200,14 +77,12 @@ case "$role" in
         ;;
 esac
 
-private_dir="/etc/aether-bond/$role$suffix"
-service_dir="/opt/aether-bond/$role$suffix"
-unit="aether-bond-$role$suffix.service"
+private_dir="/etc/aether-bond/$role"
+service_dir="/opt/aether-bond/$role"
+unit="aether-bond-$role.service"
 credentials="LoadCredential=bond-token:$private_dir/token"
-listeners=$(ss -Hltnp "sport = :$listen_port")
-main_pid=$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)
-if [[ -n $listeners && ( -z $main_pid || $main_pid == 0 || $listeners != *"pid=$main_pid,"* ) ]]; then
-    echo "TCP $listen_port is occupied by another service." >&2
+if ! systemctl is-active --quiet "$unit" && [[ -n $(ss -Hltn "sport = :$listen_port") ]]; then
+    echo "TCP $listen_port is occupied. Stop the old foreground Bond process before installing." >&2
     exit 1
 fi
 python3 -c 'import sys; raise SystemExit(sys.version_info < (3, 11))' || {
@@ -217,7 +92,6 @@ python3 -c 'import sys; raise SystemExit(sys.version_info < (3, 11))' || {
 
 install -d -m 0700 "$private_dir"
 install -d -m 0755 "$service_dir"
-printf '%s\n' "$listen_port" > "$private_dir/port"
 if [[ -n ${BOND_TOKEN_FILE:-} || ! -s $private_dir/token ]]; then
     if [[ -n ${BOND_TOKEN_FILE:-} ]]; then
         token=$(<"$BOND_TOKEN_FILE")
@@ -274,7 +148,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=exec
 DynamicUser=yes
-StateDirectory=aether-bond-$role$suffix
+StateDirectory=aether-bond-$role
 StateDirectoryMode=0700
 WorkingDirectory=$service_dir
 $credentials
@@ -282,7 +156,6 @@ $capabilities
 ExecStart=$service_dir/.venv/bin/python -u $service_dir/bond.py $args
 Restart=on-failure
 RestartSec=3
-LimitNOFILE=16384
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
