@@ -32,7 +32,14 @@ pub(crate) fn export(db: &mut Connection) -> rusqlite::Result<Vec<Value>> {
     let tx = db.transaction()?;
     let records = {
         let mut query = tx.prepare("SELECT * FROM clients ORDER BY id")?;
-        let rows = query.query_map([], client)?;
+        let rows = query.query_map([], |row| {
+            let (id, email, mut record) = client(row)?;
+            let range = row.get::<_, Option<String>>("wg_keep_alive_range")?.unwrap_or_default();
+            if range.is_empty() && record.get("keepAlive").and_then(Value::as_i64) == Some(0) {
+                record.remove("keepAlive");
+            }
+            Ok((id, email, record))
+        })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
     let mut attachments = BTreeMap::<i64, Vec<i64>>::new();
@@ -98,13 +105,15 @@ pub(crate) fn export(db: &mut Connection) -> rusqlite::Result<Vec<Value>> {
                 record.remove(key);
             }
         }
-        for key in ["keepAlive", "trafficResetDay"] {
-            if record.get(key).and_then(Value::as_i64) == Some(0) {
-                record.remove(key);
-            }
+        if record.get("trafficResetDay").and_then(Value::as_i64) == Some(0) {
+            record.remove("trafficResetDay");
         }
-        if !record.get("reverse").is_some_and(Value::is_object) {
-            record.remove("reverse");
+        if let Some(Value::Object(reverse)) = record.remove("reverse") {
+            match reverse.get("tag") {
+                Some(Value::String(tag)) => { record.insert("reverse".into(), json!({"tag": tag})); }
+                None | Some(Value::Null) => { record.insert("reverse".into(), json!({"tag": ""})); }
+                _ => {}
+            }
         }
         let mut item = json!({"client": record, "inboundIds": attachments.remove(&id)});
         if let Some(counters) = traffic.remove(&email) {

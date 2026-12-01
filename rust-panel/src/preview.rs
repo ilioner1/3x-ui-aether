@@ -365,11 +365,7 @@ async fn list_clients(State(state): State<Preview>, headers: HeaderMap) -> HttpR
 
 async fn export_clients(State(state): State<Preview>, headers: HeaderMap) -> HttpResult<Response> {
     require_owner(&state, &headers, false).await?;
-    let path = state.database.clone();
-    let exported = tokio::task::spawn_blocking(move || {
-        let mut db = open_database(&path).map_err(internal)?;
-        crate::clients::export(&mut db).map_err(internal)
-    }).await.map_err(internal)??;
+    let exported = snapshot_db(state.clone(), false, |db| crate::clients::export(db).map_err(internal)).await?;
     response(&state, Json(success(exported)), None)
 }
 

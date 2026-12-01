@@ -139,6 +139,9 @@ def seed_data(database, template_path, sub_port):
                VALUES (?, ?, 1, 21, 33, 1024, 2, 1700000000000)""",
             (inbound.lastrowid, CLIENT),
         )
+        connection.execute(
+            "INSERT INTO clients (email, enable, wg_keep_alive_range) VALUES ('migration-orphan', 0, '0')",
+        )
         sub_settings = {"subEnable": "true", "subPath": SUB_PATH, "subPort": str(sub_port),
                         "subListen": "127.0.0.1", "subEncrypt": "true"}
         for key, value in sub_settings.items():
@@ -165,11 +168,16 @@ def verify_candidate(browser, base, outbound, routing):
 def exported_client(browser, base):
     exports = request(browser, base + "panel/api/clients/export")
     row = next(item for item in exports if item["client"]["email"] == CLIENT)
+    orphan = next(item for item in exports if item["client"]["email"] == "migration-orphan")
+    assert orphan["client"]["enable"] is False
+    assert orphan["client"]["keepAlive"] == 0
+    assert orphan["inboundIds"] is None
+    assert "traffic" not in orphan
     assert row["client"]["id"] == UUID
     assert row["client"]["subId"] == SUBSCRIPTION
     assert len(row["inboundIds"]) == 2
     assert row["traffic"] == {"up": 21, "down": 33, "resetCount": 2, "lastOnline": 1700000000000}
-    return row
+    return exports
 
 
 def subscription_at(origin):
