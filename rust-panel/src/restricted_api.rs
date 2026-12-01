@@ -11,7 +11,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
@@ -33,7 +33,9 @@ pub fn router(database: impl Into<PathBuf>) -> Router {
     Router::new()
         .route("/login/{slug}", post(login))
         .route("/logout", post(logout))
-        .route("/admins", get(admins))
+        .route("/admins", get(admins).post(create_admin))
+        .route("/admins/{id}", axum::routing::delete(delete_admin))
+        .route("/admins/{id}/quota", post(set_admin_quota))
         .route("/client-inbound-choices", get(client_inbound_choices))
         .fallback(denied)
         .layer(DefaultBodyLimit::max(4096))
@@ -120,6 +122,148 @@ async fn admins(State(state): State<ApiState>, headers: HeaderMap) -> ApiResult<
     .map(Json)
 }
 
+const MAX_QUOTA_BYTES: i64 = 1_000_000 * (1 << 30);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AdminInput {
+    username: String,
+    password: String,
+    group_id: i64,
+    enabled: bool,
+    quota_bytes: i64,
+}
+
+async fn create_admin(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(input): Json<AdminInput>,
+) -> ApiResult<impl IntoResponse> {
+    let username = input.username.trim().to_lowercase();
+    if username.is_empty()
+        || username.len() > 64
+        || username.chars().any(char::is_control)
+        || !(8..=72).contains(&input.password.len())
+        || input.password.contains('\0')
+        || input.group_id <= 0
+        || !valid_quota(input.quota_bytes)
+    {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    let token = bearer_token(&headers)?.to_owned();
+    let slot = state.login_slots.clone().try_acquire_owned()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let id = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        // Check before doing expensive hashing, then again inside the write transaction.
+        let db = open_db(&state.database, true)?;
+        authorize(&db, &token, Operation::CreateDelegatedAdmin)?;
+        drop(db);
+        let hash = bcrypt::hash(&input.password, 10).map_err(internal_error)?;
+        write_authorized(&state, &token, Operation::CreateDelegatedAdmin, |db| {
+            let group_exists = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM delegated_groups WHERE id = ?1)",
+                [input.group_id],
+                |row| row.get::<_, bool>(0),
+            ).map_err(internal_error)?;
+            if !group_exists {
+                return Err(StatusCode::UNPROCESSABLE_ENTITY);
+            }
+            let count = db.execute(
+                "INSERT INTO delegated_admins
+                    (username, password_hash, group_id, enabled, quota_bytes, used_bytes, session_epoch)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, 0)
+                 ON CONFLICT(username) DO NOTHING",
+                params![username, hash, input.group_id, input.enabled, input.quota_bytes],
+            ).map_err(internal_error)?;
+            if count == 0 {
+                return Err(StatusCode::CONFLICT);
+            }
+            Ok(db.last_insert_rowid())
+        })
+    }).await.map_err(internal_error)??;
+    Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": id }))))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct QuotaInput {
+    quota_bytes: i64,
+}
+
+async fn set_admin_quota(
+    State(state): State<ApiState>,
+    RoutePath(id): RoutePath<i64>,
+    headers: HeaderMap,
+    Json(input): Json<QuotaInput>,
+) -> ApiResult<StatusCode> {
+    if !valid_quota(input.quota_bytes) {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let token = bearer_token(&headers)?.to_owned();
+    tokio::task::spawn_blocking(move || {
+        write_authorized(&state, &token, Operation::AdjustDelegatedAdminQuota, |db| {
+            let count = db.execute(
+                "UPDATE delegated_admins SET quota_bytes = ?1 WHERE id = ?2",
+                params![input.quota_bytes, id],
+            ).map_err(internal_error)?;
+            admin_write_result(count)
+        })
+    }).await.map_err(internal_error)?
+}
+
+async fn delete_admin(
+    State(state): State<ApiState>,
+    RoutePath(id): RoutePath<i64>,
+    headers: HeaderMap,
+) -> ApiResult<StatusCode> {
+    let token = bearer_token(&headers)?.to_owned();
+    tokio::task::spawn_blocking(move || {
+        write_authorized(&state, &token, Operation::DeleteDelegatedAdmin, |db| {
+            // Removing a ledger owner would bypass the account's client restrictions.
+            let referenced = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM delegated_clients WHERE admin_id = ?1)
+                     OR EXISTS(SELECT 1 FROM delegated_sales_orders WHERE admin_id = ?1)",
+                [id],
+                |row| row.get::<_, bool>(0),
+            ).map_err(internal_error)?;
+            if referenced {
+                return Err(StatusCode::CONFLICT);
+            }
+            let count = db.execute("DELETE FROM delegated_admins WHERE id = ?1", [id])
+                .map_err(internal_error)?;
+            admin_write_result(count)
+        })
+    }).await.map_err(internal_error)?
+}
+
+fn valid_quota(quota: i64) -> bool {
+    (1..=MAX_QUOTA_BYTES).contains(&quota)
+}
+
+fn admin_write_result(count: usize) -> ApiResult<StatusCode> {
+    if count == 0 {
+        Err(StatusCode::NOT_FOUND)
+    } else {
+        Ok(StatusCode::NO_CONTENT)
+    }
+}
+
+fn write_authorized<T>(
+    state: &ApiState,
+    token: &str,
+    operation: Operation,
+    write: impl FnOnce(&Connection) -> ApiResult<T>,
+) -> ApiResult<T> {
+    let mut db = open_db(&state.database, false)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(internal_error)?;
+    authorize(&tx, token, operation)?;
+    let result = write(&tx)?;
+    tx.commit().map_err(internal_error)?;
+    Ok(result)
+}
+
 #[derive(Serialize)]
 struct InboundChoice {
     id: i64,
@@ -165,17 +309,21 @@ async fn authorized_read<T: Send + 'static>(
     tokio::task::spawn_blocking(move || {
         let mut db = open_db(&state.database, true)?;
         let snapshot = db.transaction().map_err(internal_error)?;
-        if restricted_owner::session_account(&snapshot, &token, now()?)
-            .map_err(internal_error)?
-            .is_none()
-        {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        Role::RestrictedOwner.authorize(operation).map_err(|_| StatusCode::FORBIDDEN)?;
+        authorize(&snapshot, &token, operation)?;
         read(&snapshot).map_err(internal_error)
     })
     .await
     .map_err(internal_error)?
+}
+
+fn authorize(db: &Connection, token: &str, operation: Operation) -> ApiResult<()> {
+    if restricted_owner::session_account(db, token, now()?)
+        .map_err(internal_error)?
+        .is_none()
+    {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Role::RestrictedOwner.authorize(operation).map_err(|_| StatusCode::FORBIDDEN)
 }
 
 fn bearer_token(headers: &HeaderMap) -> ApiResult<&str> {
@@ -222,7 +370,7 @@ mod tests {
     use crate::restricted_owner::AccountChange;
 
     #[tokio::test]
-    async fn restricted_owner_can_read_only_the_allowed_views() {
+    async fn restricted_owner_can_manage_admins_without_access_to_network_settings() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("x-ui.db");
         let mut db = Connection::open(&path).unwrap();
@@ -233,9 +381,14 @@ mod tests {
             password: Some("example test password"),
         }).unwrap();
         db.execute_batch(
-            "CREATE TABLE delegated_admins (id INTEGER, username TEXT, group_id INTEGER,
-                 enabled BOOLEAN, quota_bytes INTEGER, used_bytes INTEGER, password_hash TEXT);
-             INSERT INTO delegated_admins VALUES (9, 'admin', 2, 1, 200, 15, 'private');
+            "CREATE TABLE delegated_admins (id INTEGER PRIMARY KEY, username TEXT UNIQUE, group_id INTEGER,
+                 enabled BOOLEAN, quota_bytes INTEGER, used_bytes INTEGER, password_hash TEXT, session_epoch INTEGER);
+             CREATE TABLE delegated_groups (id INTEGER PRIMARY KEY);
+             CREATE TABLE delegated_clients (id INTEGER PRIMARY KEY, admin_id INTEGER);
+             CREATE TABLE delegated_sales_orders (reference TEXT PRIMARY KEY, admin_id INTEGER);
+             INSERT INTO delegated_groups VALUES (2);
+             INSERT INTO delegated_admins VALUES (9, 'admin', 2, 1, 200, 15, 'private', 0);
+             INSERT INTO delegated_clients VALUES (1, 9);
              CREATE TABLE inbounds (id INTEGER, remark TEXT, protocol TEXT, enable BOOLEAN,
                  node_id INTEGER, settings TEXT);
              INSERT INTO inbounds VALUES
@@ -264,6 +417,36 @@ mod tests {
             "id": 1, "remark": "eligible", "protocol": "vless",
         }]));
 
+        let new_admin = json!({
+            "username": " New-Admin ", "groupId": 2, "enabled": true,
+            "password": "delegated test password", "quotaBytes": 500,
+        });
+        assert_eq!(request(&api, Method::POST, "/admins", None, Some(new_admin.clone())).await.status(), 401);
+        let response = request(&api, Method::POST, "/admins", Some(token), Some(new_admin.clone())).await;
+        assert_eq!(response.status(), 201);
+        let id = json_body(response).await["id"].as_i64().unwrap();
+        let (username, hash): (String, String) = db.query_row(
+            "SELECT username, password_hash FROM delegated_admins WHERE id = ?1",
+            [id], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(username, "new-admin");
+        assert!(bcrypt::verify("delegated test password", &hash).unwrap());
+        assert_eq!(request(&api, Method::POST, "/admins", Some(token), Some(new_admin)).await.status(), 409);
+
+        assert_eq!(request(&api, Method::POST, "/admins/9/quota", Some(token),
+            Some(json!({"quotaBytes": 0}))).await.status(), 422);
+        assert_eq!(request(&api, Method::POST, "/admins/9/quota", Some(token),
+            Some(json!({"quotaBytes": 190}))).await.status(), 204);
+        let (quota, used): (i64, i64) = db.query_row(
+            "SELECT quota_bytes, used_bytes FROM delegated_admins WHERE id = 9",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!((quota, used), (190, 15));
+        assert_eq!(request(&api, Method::DELETE, "/admins/9", Some(token), None).await.status(), 409);
+        let added_path = format!("/admins/{id}");
+        assert_eq!(request(&api, Method::DELETE, &added_path, Some(token), None).await.status(), 204);
+        assert_eq!(request(&api, Method::DELETE, &added_path, Some(token), None).await.status(), 404);
+
         for (method, path) in [
             (Method::GET, "/inbounds"),
             (Method::POST, "/inbounds/add"),
@@ -277,6 +460,8 @@ mod tests {
         }
         assert_eq!(request(&api, Method::POST, "/logout", Some(token), None).await.status(), 204);
         assert_eq!(request(&api, Method::GET, "/admins", Some(token), None).await.status(), 401);
+        assert_eq!(request(&api, Method::POST, "/admins/9/quota", Some(token),
+            Some(json!({"quotaBytes": 400}))).await.status(), 401);
     }
 
     async fn request(
