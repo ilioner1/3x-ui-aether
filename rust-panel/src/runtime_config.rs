@@ -94,15 +94,23 @@ fn render(db: &Connection, now_ms: i64) -> Result<Value> {
         let flow_allowed = !disable_flow && (encrypted_vless ||
             (network == "tcp" && matches!(security, "tls" | "reality") &&
              matches!(protocol.as_str(), "vless" | "trojan")));
-        let clients = match protocol.as_str() {
-            "vless" | "vmess" | "trojan" | "masque" => {
+        let mut clients = match protocol.as_str() {
+            "vless" | "vmess" | "trojan" | "masque" | "shadowsocks" | "hysteria" => {
                 render_clients(db, id, now_ms, &protocol, flow_allowed)?
             }
             "http" | "mixed" | "tunnel" | "tun" => Vec::new(),
             _ => return Err(unsupported("An enabled inbound uses an unported protocol")),
         };
-        if protocol == "vless" {
-            settings.remove("encryption");
+        match protocol.as_str() {
+            "vless" => { settings.remove("encryption"); }
+            "shadowsocks" => normalize_shadowsocks(&mut settings, &mut clients)?,
+            "hysteria" => {
+                settings.insert("version".into(), 2.into());
+                if let Some(transport) = stream.get_mut("hysteriaSettings").and_then(Value::as_object_mut) {
+                    transport.insert("version".into(), 2.into());
+                }
+            }
+            _ => {}
         }
         if settings.contains_key("clients") || !clients.is_empty() {
             settings.insert("clients".into(), Value::Array(clients));
@@ -144,7 +152,7 @@ fn render(db: &Connection, now_ms: i64) -> Result<Value> {
 fn render_clients(db: &Connection, inbound: i64, now: i64, protocol: &str, flow_allowed: bool) -> Result<Vec<Value>> {
     let mut statement = db.prepare(
         "SELECT c.email, COALESCE(c.uuid,''), COALESCE(c.password,''), COALESCE(c.reverse,''),
-                COALESCE(ci.flow_override,'')
+                COALESCE(ci.flow_override,''), COALESCE(c.auth,'')
          FROM client_inbounds AS ci JOIN clients AS c ON c.id=ci.client_id
          LEFT JOIN client_traffics AS t ON t.email=c.email
          WHERE ci.inbound_id=?1 AND c.enable=1 AND COALESCE(t.enable,1)=1
@@ -153,11 +161,10 @@ fn render_clients(db: &Connection, inbound: i64, now: i64, protocol: &str, flow_
            AND (COALESCE(c.total_gb,0)<=0 OR c.total_gb>COALESCE(t.up,0)+COALESCE(t.down,0))
            AND (COALESCE(t.total,0)<=0 OR t.total>COALESCE(t.up,0)+COALESCE(t.down,0))
            AND NOT EXISTS (
-               SELECT 1 FROM client_global_traffics AS g WHERE g.email=c.email AND g.updated_at>=?3
-                 AND (
-                    (COALESCE(c.total_gb,0)>0 AND c.total_gb<=MAX(COALESCE(t.up,0),COALESCE(g.up,0))+MAX(COALESCE(t.down,0),COALESCE(g.down,0)))
-                    OR (COALESCE(t.total,0)>0 AND t.total<=MAX(COALESCE(t.up,0),COALESCE(g.up,0))+MAX(COALESCE(t.down,0),COALESCE(g.down,0)))
-                 )
+               SELECT g.email FROM client_global_traffics AS g WHERE g.email=c.email AND g.updated_at>=?3
+                 GROUP BY g.email
+                 HAVING (COALESCE(c.total_gb,0)>0 AND c.total_gb<=MAX(COALESCE(t.up,0),COALESCE(MAX(g.up),0))+MAX(COALESCE(t.down,0),COALESCE(MAX(g.down),0)))
+                     OR (COALESCE(t.total,0)>0 AND t.total<=MAX(COALESCE(t.up,0),COALESCE(MAX(g.up),0))+MAX(COALESCE(t.down,0),COALESCE(MAX(g.down),0)))
            )
          ORDER BY c.id",
     )?;
@@ -169,6 +176,7 @@ fn render_clients(db: &Connection, inbound: i64, now: i64, protocol: &str, flow_
         let (column, field) = match protocol {
             "vless" | "vmess" => (1, "id"),
             "masque" => (2, "pass"),
+            "hysteria" => (5, "auth"),
             _ => (2, "password"),
         };
         let key: String = row.get(column)?;
@@ -196,13 +204,37 @@ fn render_clients(db: &Connection, inbound: i64, now: i64, protocol: &str, flow_
     Ok(clients)
 }
 
+fn normalize_shadowsocks(settings: &mut Map<String, Value>, clients: &mut [Value]) -> Result<()> {
+    let method = settings.get("method").and_then(Value::as_str).unwrap_or_default();
+    if method.starts_with("2022-blake3-") {
+        let has_users = !settings.contains_key("clients") && settings.get("users").and_then(Value::as_array)
+            .is_some_and(|users| !users.is_empty());
+        if clients.is_empty() && !has_users {
+            return Err(unsupported("Shadowsocks 2022 requires a locked placeholder peer when all clients are disabled"));
+        }
+        return Ok(());
+    }
+    let method = if matches!(method, "none" | "plain") {
+        settings.insert("method".into(), "chacha20-ietf-poly1305".into());
+        "chacha20-ietf-poly1305".to_owned()
+    } else {
+        method.to_owned()
+    };
+    if !method.is_empty() {
+        for client in clients {
+            client["method"] = method.clone().into();
+        }
+    }
+    Ok(())
+}
+
 fn prepare_template(config: &mut Value) -> Result<()> {
     for section in ["routing", "dns"] {
         if config[section].get("script").is_some() {
             return Err(unsupported("Scripted routing or DNS requires the legacy renderer"));
         }
     }
-    if let Some(api) = config["api"].as_object_mut() {
+    if let Some(api) = config.get_mut("api").and_then(Value::as_object_mut) {
         let services = api.entry("services").or_insert_with(|| json!([]));
         let services = services.as_array_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "API services must be an array"))?;
@@ -212,7 +244,7 @@ fn prepare_template(config: &mut Value) -> Result<()> {
             }
         }
     }
-    if let Some(policy) = config["policy"].as_object_mut() {
+    if let Some(policy) = config.get_mut("policy").and_then(Value::as_object_mut) {
         let levels = policy.entry("levels").or_insert_with(|| json!({}));
         let levels = levels.as_object_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Policy levels must be an object"))?;
@@ -222,7 +254,7 @@ fn prepare_template(config: &mut Value) -> Result<()> {
         }
     }
     let api_tag = config["api"]["tag"].as_str().unwrap_or("api").to_owned();
-    if let Some(routing) = config["routing"].as_object_mut() {
+    if let Some(routing) = config.get_mut("routing").and_then(Value::as_object_mut) {
         if let Some(rules) = routing.get_mut("rules").and_then(Value::as_array_mut) {
             rules.retain_mut(|rule| {
                 let api = rule["outboundTag"].as_str() == Some(api_tag.as_str()) && rule["inboundTag"].as_array()
@@ -234,4 +266,22 @@ fn prepare_template(config: &mut Value) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_shadowsocks_method_is_updated_and_unregistered_2022_is_rejected() {
+        let mut settings = object(r#"{"method":"none","clients":[]}"#).unwrap();
+        let mut users = vec![json!({"email":"existing","password":"old"})];
+        normalize_shadowsocks(&mut settings, &mut users).unwrap();
+        assert_eq!(settings["method"], "chacha20-ietf-poly1305");
+        assert_eq!(users[0]["method"], "chacha20-ietf-poly1305");
+
+        let mut settings = object(r#"{"method":"2022-blake3-aes-128-gcm","clients":[]}"#).unwrap();
+        assert!(normalize_shadowsocks(&mut settings, &mut []).is_err());
+        normalize_shadowsocks(&mut settings, &mut users).unwrap();
+    }
 }

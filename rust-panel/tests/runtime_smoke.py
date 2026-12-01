@@ -120,6 +120,24 @@ with socket.socket() as listener:
                 ALTER TABLE inbounds ADD COLUMN node_id INTEGER;
                 ALTER TABLE inbounds ADD COLUMN enable INTEGER;
                 ALTER TABLE delegated_clients ADD COLUMN client_id INTEGER;
+                ALTER TABLE clients ADD COLUMN email TEXT;
+                ALTER TABLE clients ADD COLUMN uuid TEXT;
+                ALTER TABLE clients ADD COLUMN password TEXT;
+                ALTER TABLE clients ADD COLUMN reverse TEXT;
+                ALTER TABLE clients ADD COLUMN auth TEXT;
+                ALTER TABLE clients ADD COLUMN enable INTEGER;
+                ALTER TABLE clients ADD COLUMN expiry_time INTEGER;
+                ALTER TABLE clients ADD COLUMN total_gb INTEGER;
+                ALTER TABLE client_inbounds ADD COLUMN flow_override TEXT;
+                CREATE TABLE client_traffics (email TEXT, enable INTEGER, expiry_time INTEGER, total INTEGER, up INTEGER, down INTEGER);
+                CREATE TABLE client_global_traffics (email TEXT, updated_at INTEGER, up INTEGER, down INTEGER);
+                UPDATE clients SET email='existing', uuid='fb365277-c29a-4643-a291-4d204759806a', enable=1 WHERE id=4;
+                INSERT INTO clients (id,sub_id,email,uuid,enable,total_gb) VALUES
+                    (5,'old-subscription','spent','7fe756d2-8e42-4cc7-8cca-86d5f57e432b',1,5);
+                INSERT INTO client_traffics VALUES ('spent',1,0,5,4,1);
+                INSERT INTO client_inbounds (client_id,inbound_id) VALUES (4,10),(5,10);
+                INSERT INTO inbounds (id,tag,listen,protocol,settings,enable) VALUES
+                    (10,'legacy-vless','127.0.0.1','vless','{"decryption":"none","clients":[{"email":"stale"}]}',1);
                 CREATE TABLE outbound_subscriptions (enabled INTEGER);
                 CREATE TABLE inbound_fallbacks (id INTEGER);
                 CREATE TABLE nodes (id INTEGER);
@@ -127,6 +145,10 @@ with socket.socket() as listener:
                     settings='{"auth":"noauth"}', enable=1 WHERE id=9;
             """)
             db.execute("UPDATE inbounds SET port=? WHERE id=9", (port,))
+            other_port = available_port()
+            while other_port == port:
+                other_port = available_port()
+            db.execute("UPDATE inbounds SET port=? WHERE id=10", (other_port,))
             template = json.loads(original)
             template["inbounds"] = []
             template["routing"]["rules"][0]["inboundTag"] = ["old-inbound"]
@@ -164,6 +186,9 @@ with socket.socket() as listener:
                 prepared = json.loads((work / "config.json").read_text(encoding="utf-8"))
                 assert prepared["routing"]["rules"] == [template["routing"]["rules"][0]]
                 assert prepared["inbounds"][0]["tag"] == "old-inbound"
+                assert prepared["inbounds"][1]["settings"]["clients"] == [
+                    {"email": "existing", "id": "fb365277-c29a-4643-a291-4d204759806a"},
+                ]
                 assert prepared["outbounds"][1]["tag"] == "masque-psiphon"
                 assert prepared["outbounds"][1]["protocol"] == "socks"
             finally:
