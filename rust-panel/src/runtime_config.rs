@@ -11,8 +11,7 @@ pub fn from_sqlite(path: &Path) -> Result<Value> {
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(std::time::Duration::from_secs(2))?;
     let tx = db.transaction()?;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-    let config = render(&tx, i64::try_from(now.as_millis())?)?;
+    let config = render_now(&tx)?;
     tx.commit()?;
     Ok(config)
 }
@@ -31,6 +30,11 @@ fn object(raw: &str) -> Result<Map<String, Value>> {
 fn setting(db: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     db.query_row("SELECT value FROM settings WHERE key = ?1 ORDER BY id LIMIT 1", [key],
         |row| row.get(0)).optional()
+}
+
+pub(crate) fn render_now(db: &Connection) -> Result<Value> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    render(db, i64::try_from(now.as_millis())?)
 }
 
 fn render(db: &Connection, now_ms: i64) -> Result<Value> {

@@ -12,7 +12,7 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{any, get, post},
-    Json, Router,
+    Form, Json, Router,
 };
 use hmac::{Hmac, Mac};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -32,6 +32,7 @@ type HttpResult<T> = Result<T, StatusCode>;
 struct Preview {
     database: PathBuf,
     dist: PathBuf,
+    xray_binary: Option<PathBuf>,
     base: String,
     sessions: Arc<Mutex<HashMap<String, Session>>>,
     last_login: Arc<Mutex<Option<Instant>>>,
@@ -44,7 +45,7 @@ struct Session {
 }
 
 pub fn router(database: &Path, dist: &Path) -> Result<Router, Box<dyn std::error::Error>> {
-    build_router(database, dist, false)
+    build_router(database, dist, false, None)
 }
 
 /// Run mutable account operations exclusively on a snapshot owned by this process.
@@ -55,10 +56,16 @@ pub struct MigrationPreview {
 
 impl MigrationPreview {
     pub fn from_database(source: &Path, dist: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::from_database_with_xray(source, dist, None)
+    }
+
+    pub fn from_database_with_xray(
+        source: &Path, dist: &Path, xray_binary: Option<&Path>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let snapshot = tempfile::tempdir()?;
         let path = snapshot.path().join("x-ui.db");
         crate::migration::stage_preview_sqlite(source, &path)?;
-        let app = build_router(&path, dist, true)?;
+        let app = build_router(&path, dist, true, xray_binary)?;
         Ok(Self { app, snapshot })
     }
 
@@ -67,9 +74,12 @@ impl MigrationPreview {
     }
 }
 
-fn build_router(database: &Path, dist: &Path, writable_snapshot: bool) -> Result<Router, Box<dyn std::error::Error>> {
+fn build_router(
+    database: &Path, dist: &Path, writable_snapshot: bool, xray_binary: Option<&Path>,
+) -> Result<Router, Box<dyn std::error::Error>> {
     let database = database.canonicalize()?;
     let dist = dist.canonicalize()?;
+    let xray_binary = xray_binary.map(Path::canonicalize).transpose()?;
     for file in ["index.html", "login.html"] {
         if !dist.join(file).is_file() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "Missing existing UI build").into());
@@ -120,10 +130,16 @@ fn build_router(database: &Path, dist: &Path, writable_snapshot: bool) -> Result
     } else {
         app
     };
+    let app = if writable_snapshot && xray_binary.is_some() {
+        app.route(&route("panel/api/xray/update"), post(update_xray_settings)
+            .layer(DefaultBodyLimit::max(2 * 1024 * 1024)))
+    } else {
+        app
+    };
     let restricted = writable_snapshot.then(|| restricted_api::router(database.clone()));
     let app: Router = app.layer(DefaultBodyLimit::max(16 * 1024))
         .with_state(Preview {
-            database, dist, base: base.clone(), sessions: Arc::new(Mutex::new(HashMap::new())),
+            database, dist, xray_binary, base: base.clone(), sessions: Arc::new(Mutex::new(HashMap::new())),
             last_login: Arc::new(Mutex::new(None)),
         });
     Ok(match restricted {
@@ -225,6 +241,71 @@ async fn two_factor_enabled(State(state): State<Preview>, headers: HeaderMap) ->
         enabled(&open_database(&path)?, "twoFactorEnable")
     }).await.map_err(internal)?.map_err(internal)?;
     response(&state, Json(success(enabled)), None)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct XraySettingsForm {
+    xray_setting: String,
+    #[serde(default)]
+    outbound_test_url: String,
+}
+
+async fn update_xray_settings(
+    State(state): State<Preview>, headers: HeaderMap, Form(form): Form<XraySettingsForm>,
+) -> HttpResult<Response> {
+    require_owner(&state, &headers, true).await?;
+    let result = snapshot_db(state.clone(), true, move |db| {
+        let binary = state.xray_binary.as_ref().ok_or(StatusCode::NOT_IMPLEMENTED)?;
+        save_xray_settings(db, binary, form)
+    }).await;
+    let message = match result {
+        Ok(()) => success(Value::Null),
+        Err(StatusCode::UNPROCESSABLE_ENTITY) => json!({
+            "success":false, "msg":"Xray rejected the settings or the snapshot uses unsupported options",
+            "obj":null
+        }),
+        Err(error) => return Err(error),
+    };
+    let mut response = Json(message).into_response();
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+fn save_xray_settings(db: &mut Connection, binary: &Path, form: XraySettingsForm) -> HttpResult<()> {
+    let parsed = crate::xray_settings::parse_template(&form.xray_setting)
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    let raw = serde_json::to_string(&parsed).map_err(internal)?;
+    let outbound_url = form.outbound_test_url.trim();
+    let outbound_url = if outbound_url.is_empty() {
+        "https://www.google.com/generate_204".to_owned()
+    } else {
+        let parsed = url::Url::parse(outbound_url).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+        if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host()
+            || !parsed.username().is_empty() || parsed.password().is_some()
+        {
+            return Err(StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        parsed.to_string()
+    };
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(internal)?;
+    for (key, value) in [("xrayTemplateConfig", &raw), ("xrayOutboundTestUrl", &outbound_url)] {
+        let changed = tx.execute(
+            "UPDATE settings SET value=?2 WHERE id=(SELECT id FROM settings WHERE key=?1 ORDER BY id LIMIT 1)",
+            (key, value),
+        ).map_err(internal)?;
+        if changed == 0 {
+            tx.execute("INSERT INTO settings (key, value) VALUES (?1,?2)", (key, value))
+                .map_err(internal)?;
+        }
+    }
+    let generated = crate::runtime_config::render_now(&tx)
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    let scratch = tempfile::tempdir().map_err(internal)?;
+    crate::xray::check(binary, scratch.path(), "live", generated)
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    tx.commit().map_err(internal)
 }
 
 async fn read_xray_settings(State(state): State<Preview>, headers: HeaderMap) -> HttpResult<Response> {
@@ -591,6 +672,43 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn rejected_xray_change_rolls_back_both_settings() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("xray-check");
+        std::fs::write(&binary, r#"#!/bin/sh
+test "$1" = run && test "$2" = -test && test "$3" = -c || exit 1
+if grep -q rejected "$4"; then exit 13; fi
+"#).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE settings (id INTEGER PRIMARY KEY, key TEXT, value TEXT);
+             CREATE TABLE inbounds (id INTEGER, listen TEXT, port INTEGER, protocol TEXT, tag TEXT,
+                 settings TEXT, stream_settings TEXT, sniffing TEXT, disable_flow INTEGER,
+                 enable INTEGER, node_id INTEGER);
+             CREATE TABLE outbound_subscriptions (enabled INTEGER);
+             CREATE TABLE delegated_clients (client_id INTEGER);
+             CREATE TABLE inbound_fallbacks (id INTEGER);
+             CREATE TABLE nodes (id INTEGER);"
+        ).unwrap();
+        let good = XraySettingsForm {
+            xray_setting: json!({"outbounds":[{"tag":"kept","protocol":"freedom"}]}).to_string(),
+            outbound_test_url: "https://example.test/first".into(),
+        };
+        save_xray_settings(&mut db, &binary, good).unwrap();
+        let original = setting(&db, "xrayTemplateConfig").unwrap();
+        let bad = XraySettingsForm {
+            xray_setting: json!({"outbounds":[{"tag":"rejected","protocol":"freedom"}]}).to_string(),
+            outbound_test_url: "https://example.test/second".into(),
+        };
+        assert_eq!(save_xray_settings(&mut db, &binary, bad), Err(StatusCode::UNPROCESSABLE_ENTITY));
+        assert_eq!(setting(&db, "xrayTemplateConfig").unwrap(), original);
+        assert_eq!(setting(&db, "xrayOutboundTestUrl").unwrap().as_deref(), Some("https://example.test/first"));
+    }
 
     #[test]
     fn totp_uses_existing_base32_normalization_and_clock_skew() {

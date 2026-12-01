@@ -39,7 +39,10 @@ fn main() -> ExitCode {
             serve_preview(preview::router(database.as_ref(), dist.as_ref()))
         }
         [command, database, dist] if command == "serve-migration-preview" => {
-            serve_migration_preview(database.as_ref(), dist.as_ref())
+            serve_migration_preview(database.as_ref(), dist.as_ref(), None)
+        }
+        [command, database, dist, xray] if command == "serve-migration-preview" => {
+            serve_migration_preview(database.as_ref(), dist.as_ref(), Some(xray.as_ref()))
         }
         _ => {
             eprintln!("Usage: xui-rust-panel inspect-sqlite <database-copy>");
@@ -55,7 +58,7 @@ fn main() -> ExitCode {
             eprintln!("       xui-rust-panel compare-sqlite <before-copy> <after-copy>");
             eprintln!("       xui-rust-panel serve-subscriptions-preview <database-copy> <share-host>");
             eprintln!("       xui-rust-panel serve-preview <database-copy> <built-ui>");
-            eprintln!("       xui-rust-panel serve-migration-preview <database> <built-ui>");
+            eprintln!("       xui-rust-panel serve-migration-preview <database> <built-ui> [xray-binary]");
             return ExitCode::from(2);
         }
     };
@@ -68,8 +71,8 @@ fn main() -> ExitCode {
     }
 }
 
-fn serve_migration_preview(database: &Path, dist: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let staging = preview::MigrationPreview::from_database(database, dist)?;
+fn serve_migration_preview(database: &Path, dist: &Path, xray: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
+    let staging = preview::MigrationPreview::from_database_with_xray(database, dist, xray)?;
     serve_preview(Ok(staging.app.clone()))
 }
 
