@@ -24,7 +24,7 @@ jobs:
         run: |
           curl -fsSL --retry 3 "$LEGACY_RELEASE" -o "$RUNNER_TEMP/legacy.tar.gz"
           echo "$LEGACY_SHA256  $RUNNER_TEMP/legacy.tar.gz" | sha256sum --check
-          tar -xf "$RUNNER_TEMP/legacy.tar.gz" -C "$RUNNER_TEMP" x-ui/bin/xray-linux-amd64
+          tar -xf "$RUNNER_TEMP/legacy.tar.gz" -C "$RUNNER_TEMP"
           python3 tests/runtime_smoke.py target/release/xui-rust-panel "$RUNNER_TEMP/x-ui/bin/xray-linux-amd64"
       - uses: actions/setup-node@v4
         with:
@@ -33,6 +33,10 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci && npm run build
         working-directory: frontend
+      - name: Smoke test staged panel on the released panel database
+        run: |
+          python3 tests/panel_upgrade_smoke.py target/release/xui-rust-panel \
+            "$RUNNER_TEMP/x-ui/x-ui" ../internal/web/dist ../internal/web/service/config.json
       - run: |
           mkdir -p package
           cp target/release/xui-rust-panel README.md package/
