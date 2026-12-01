@@ -358,11 +358,14 @@ fn vmess_link(
     if transport == "grpc" {
         vmess["path"] = value("serviceName").into();
         vmess["authority"] = value("authority").into();
-    } else if matches!(transport, "ws" | "httpupgrade") {
-        vmess["path"] = value("path").into();
-        vmess["host"] = value("host").into();
+    } else {
+        for key in ["path", "host"] {
+            if params.contains_key(key) {
+                vmess[key] = value(key).into();
+            }
+        }
     }
-    for key in ["sni", "alpn", "fp"] {
+    for key in ["sni", "alpn", "fp", "ech", "vcn", "pcs", "cs"] {
         if params.contains_key(key) {
             vmess[key] = value(key).into();
         }
@@ -450,14 +453,34 @@ fn share_link(
     }
     let alpn = stream.pointer("/tlsSettings/alpn").and_then(Value::as_array).into_iter()
         .flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(",");
+    let pins;
     if security == "tls" {
         let tls = &stream["tlsSettings"];
-        if tls["settings"].as_object().is_some_and(|options| options.keys().any(|key| key != "fingerprint")) {
+        let options = &tls["settings"];
+        const SUPPORTED: [&str; 5] = [
+            "fingerprint", "echConfigList", "verifyPeerCertByName", "pinnedPeerCertSha256", "cipherSuites",
+        ];
+        if options.as_object().is_some_and(|options| options.keys().any(|key| !SUPPORTED.contains(&key.as_str()))) {
             return Err(StatusCode::NOT_IMPLEMENTED);
         }
         if !alpn.is_empty() { params.insert("alpn", &alpn); }
         if tls.get("serverName").is_some() { params.insert("sni", text(tls, "/serverName")); }
-        if tls.pointer("/settings/fingerprint").is_some() { params.insert("fp", text(tls, "/settings/fingerprint")); }
+        if options.get("fingerprint").is_some() { params.insert("fp", text(options, "/fingerprint")); }
+        for (path, key) in [("/echConfigList", "ech"), ("/cipherSuites", "cs")] {
+            let value = text(options, path);
+            if !value.is_empty() {
+                params.insert(key, value);
+            }
+        }
+        let peer_name = text(options, "/verifyPeerCertByName").trim();
+        if !peer_name.is_empty() {
+            params.insert("vcn", peer_name);
+        }
+        pins = options["pinnedPeerCertSha256"].as_array().into_iter().flatten()
+            .filter_map(Value::as_str).filter(|pin| !pin.is_empty()).collect::<Vec<_>>().join(",");
+        if !pins.is_empty() {
+            params.insert("pcs", &pins);
+        }
     }
     let spider;
     if security == "reality" {
@@ -559,6 +582,34 @@ mod tests {
         assert_eq!(app.clone().oneshot(request("/legacy/sub/absent")).await.unwrap().status(), StatusCode::NOT_FOUND);
         db.execute("UPDATE clients SET limit_hwid=1 WHERE id=4", []).unwrap();
         assert_eq!(app.oneshot(request("/legacy/sub/old-id")).await.unwrap().status(), StatusCode::NOT_IMPLEMENTED);
+    }
+
+    #[test]
+    fn vmess_tcp_http_and_tls_forward_existing_client_parameters() {
+        let stream = json!({
+            "network": "tcp", "security": "tls",
+            "tcpSettings": { "header": {
+                "type": "http",
+                "request": {"path": ["/legacy"], "headers": {"Host": ["request.example.test"]}},
+                "response": {"headers": {"HOST": "response.example.test"}}
+            }},
+            "tlsSettings": { "settings": {
+                "echConfigList": "legacy-ech",
+                "verifyPeerCertByName": "  verify.example.test ",
+                "pinnedPeerCertSha256": ["existing-base64-pin", ""],
+                "cipherSuites": "TLS_AES_256_GCM_SHA384"
+            }}
+        });
+        let link = vmess_link("existing-uuid", "cdn.example.test", 443, "office", &stream, "auto").unwrap();
+        let data = BASE64.decode(link.strip_prefix("vmess://").unwrap().as_bytes()).unwrap();
+        let config: Value = serde_json::from_slice(&data).unwrap();
+        for (key, value) in [
+            ("type", "http"), ("path", "/legacy"), ("host", "response.example.test"),
+            ("ech", "legacy-ech"), ("vcn", "verify.example.test"), ("pcs", "existing-base64-pin"),
+            ("cs", "TLS_AES_256_GCM_SHA384"),
+        ] {
+            assert_eq!(config[key], value, "{key}");
+        }
     }
 
     #[test]
