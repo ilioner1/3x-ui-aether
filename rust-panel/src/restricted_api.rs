@@ -34,7 +34,7 @@ pub fn router(database: impl Into<PathBuf>) -> Router {
         .route("/login/{slug}", post(login))
         .route("/logout", post(logout))
         .route("/admins", get(admins).post(create_admin))
-        .route("/admins/{id}", axum::routing::delete(delete_admin))
+        .route("/admins/{id}", axum::routing::patch(update_admin).delete(delete_admin))
         .route("/admins/{id}/quota", post(set_admin_quota))
         .route("/client-inbound-choices", get(client_inbound_choices))
         .fallback(denied)
@@ -134,17 +134,23 @@ struct AdminInput {
     quota_bytes: i64,
 }
 
+fn admin_username(value: &str) -> Option<String> {
+    let name = value.trim().to_lowercase();
+    (!name.is_empty() && name.len() <= 64 && !name.chars().any(char::is_control))
+        .then_some(name)
+}
+
+fn valid_admin_password(password: &str) -> bool {
+    (8..=72).contains(&password.len()) && !password.contains('\0')
+}
+
 async fn create_admin(
     State(state): State<ApiState>,
     headers: HeaderMap,
     Json(input): Json<AdminInput>,
 ) -> ApiResult<impl IntoResponse> {
-    let username = input.username.trim().to_lowercase();
-    if username.is_empty()
-        || username.len() > 64
-        || username.chars().any(char::is_control)
-        || !(8..=72).contains(&input.password.len())
-        || input.password.contains('\0')
+    let username = admin_username(&input.username).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    if !valid_admin_password(&input.password)
         || input.group_id <= 0
         || !valid_quota(input.quota_bytes)
     {
@@ -184,6 +190,70 @@ async fn create_admin(
         })
     }).await.map_err(internal_error)??;
     Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": id }))))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AdminUpdate {
+    username: Option<String>,
+    password: Option<String>,
+    enabled: Option<bool>,
+}
+
+async fn update_admin(
+    State(state): State<ApiState>,
+    RoutePath(id): RoutePath<i64>,
+    headers: HeaderMap,
+    Json(input): Json<AdminUpdate>,
+) -> ApiResult<StatusCode> {
+    let username = input.username.as_deref().map(|name| {
+        admin_username(name).ok_or(StatusCode::UNPROCESSABLE_ENTITY)
+    }).transpose()?;
+    if input.password.as_deref().is_some_and(|password| !valid_admin_password(password))
+        || (username.is_none() && input.password.is_none() && input.enabled.is_none())
+    {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let token = bearer_token(&headers)?.to_owned();
+    let slot = if input.password.is_some() {
+        Some(state.login_slots.clone().try_acquire_owned().map_err(|_| StatusCode::TOO_MANY_REQUESTS)?)
+    } else {
+        None
+    };
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let hash = if let Some(password) = input.password {
+            let db = open_db(&state.database, true)?;
+            authorize(&db, &token, Operation::UpdateDelegatedAdmin)?;
+            Some(bcrypt::hash(password, 10).map_err(internal_error)?)
+        } else {
+            None
+        };
+        write_authorized(&state, &token, Operation::UpdateDelegatedAdmin, |db| {
+            if let Some(name) = &username {
+                let taken = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM delegated_admins WHERE username = ?1 AND id <> ?2)",
+                    params![name, id],
+                    |row| row.get::<_, bool>(0),
+                ).map_err(internal_error)?;
+                if taken {
+                    return Err(StatusCode::CONFLICT);
+                }
+            }
+            let count = db.execute(
+                "UPDATE delegated_admins SET
+                    username = COALESCE(?1, username),
+                    password_hash = COALESCE(?2, password_hash),
+                    enabled = COALESCE(?3, enabled),
+                    session_epoch = session_epoch + CASE
+                        WHEN COALESCE(?1, username) <> username OR ?2 IS NOT NULL
+                             OR COALESCE(?3, enabled) <> enabled THEN 1 ELSE 0 END
+                 WHERE id = ?4",
+                params![username, hash, input.enabled, id],
+            ).map_err(internal_error)?;
+            admin_write_result(count)
+        })
+    }).await.map_err(internal_error)?
 }
 
 #[derive(Deserialize)]
@@ -444,6 +514,20 @@ mod tests {
         assert_eq!((quota, used), (190, 15));
         assert_eq!(request(&api, Method::DELETE, "/admins/9", Some(token), None).await.status(), 409);
         let added_path = format!("/admins/{id}");
+        assert_eq!(request(&api, Method::PATCH, &added_path, Some(token),
+            Some(json!({"username": "Changed", "enabled": false}))).await.status(), 204);
+        assert_eq!(request(&api, Method::PATCH, &added_path, Some(token),
+            Some(json!({"username": "Changed", "enabled": false}))).await.status(), 204);
+        let updated: (String, bool, i64) = db.query_row(
+            "SELECT username, enabled, session_epoch FROM delegated_admins WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(updated, ("changed".into(), false, 1));
+        assert_eq!(request(&api, Method::PATCH, &added_path, None,
+            Some(json!({"enabled": true}))).await.status(), 401);
+        assert_eq!(request(&api, Method::PATCH, &added_path, Some(token),
+            Some(json!({"groupId": 2}))).await.status(), 422);
         assert_eq!(request(&api, Method::DELETE, &added_path, Some(token), None).await.status(), 204);
         assert_eq!(request(&api, Method::DELETE, &added_path, Some(token), None).await.status(), 404);
 
