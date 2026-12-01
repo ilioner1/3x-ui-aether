@@ -1,0 +1,318 @@
+use std::{collections::BTreeMap, path::Path};
+
+use axum::{
+    extract::{Path as RoutePath, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    routing::get,
+    Router,
+};
+use data_encoding::BASE64;
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde_json::Value;
+
+#[derive(Clone)]
+struct SubscriptionState {
+    database: std::path::PathBuf,
+    host: String,
+}
+
+type Result<T> = std::result::Result<T, StatusCode>;
+
+pub fn preview(database: &Path, public_host: &str) -> std::result::Result<Router, Box<dyn std::error::Error>> {
+    let host = url::Host::parse(public_host)?.to_string();
+    if host.is_empty() || host.bytes().any(|b| b.is_ascii_whitespace() || b == b'%') {
+        return Err("Invalid share host".into());
+    }
+    let database = database.canonicalize()?;
+    let db = open(&database)?;
+    let path = setting(&db, "subPath")?.unwrap_or_else(|| "/sub/".into());
+    let prefix = path.trim_matches('/');
+    if prefix.is_empty() || prefix.split('/').any(|part| {
+        part.is_empty() || matches!(part, "." | "..")
+            || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.~".contains(&b))
+    }) {
+        return Err("Invalid legacy subscription path".into());
+    }
+    Ok(Router::new().route(&format!("/{prefix}/{{id}}"), get(raw_subscription))
+        .with_state(SubscriptionState { database, host }))
+}
+
+fn open(path: &Path) -> rusqlite::Result<Connection> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(std::time::Duration::from_secs(2))?;
+    Ok(db)
+}
+
+fn setting(db: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    db.query_row("SELECT value FROM settings WHERE key=?1 ORDER BY id LIMIT 1", [key],
+        |row| row.get(0)).optional()
+}
+
+fn internal(_: impl std::fmt::Display) -> StatusCode {
+    StatusCode::INTERNAL_SERVER_ERROR
+}
+
+async fn raw_subscription(
+    State(state): State<SubscriptionState>, RoutePath(id): RoutePath<String>,
+) -> Result<Response> {
+    if id.trim().is_empty() || id.len() > 512 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let body = tokio::task::spawn_blocking(move || {
+        let mut db = open(&state.database).map_err(internal)?;
+        render(&mut db, &id, &state.host)
+    }).await.map_err(internal)??;
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok((headers, body).into_response())
+}
+
+fn render(db: &mut Connection, id: &str, host: &str) -> Result<String> {
+    let tx = db.transaction().map_err(internal)?;
+    let enabled = |key: &str, default| setting(&tx, key).map_err(internal)
+        .map(|value| value.map_or(default, |value| matches!(value.as_str(), "true" | "1")));
+    if !enabled("subEnable", true)? {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    // Advanced policies and alternate renderers must keep using the legacy service
+    // until their Rust equivalents enforce the same limits and output.
+    for key in ["subInfoNodeEnable", "subJsonAutoDetect", "subClashAutoDetect",
+                "subEnableRouting", "subHappAlwaysHwid", "subHappAutoDetect", "subIncyEnableRouting"] {
+        if enabled(key, false)? {
+            return Err(StatusCode::NOT_IMPLEMENTED);
+        }
+    }
+    let extra: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM client_external_links AS l JOIN clients AS c ON c.id=l.client_id WHERE c.sub_id=?1)
+             OR EXISTS(SELECT 1 FROM delegated_clients AS d JOIN clients AS c ON (c.id=d.client_id OR c.email=d.initial_email) WHERE c.sub_id=?1)",
+        [id], |row| row.get(0),
+    ).map_err(internal)?;
+    if extra {
+        return Err(StatusCode::NOT_IMPLEMENTED);
+    }
+    let remarks = setting(&tx, "remarkTemplate").map_err(internal)?;
+    if remarks.as_deref().is_some_and(|value| !matches!(
+        value, "{{INBOUND}}-{{EMAIL}}|📊{{TRAFFIC_LEFT}}|⏳{{DAYS_LEFT}}D"
+    )) {
+        return Err(StatusCode::NOT_IMPLEMENTED);
+    }
+
+    let mut output = String::new();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(internal)?;
+    let now = i64::try_from(now.as_millis()).map_err(internal)?;
+    let global: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM client_global_traffics AS g JOIN clients AS c ON c.email=g.email
+                        WHERE c.sub_id=?1 AND g.updated_at>=?2)",
+        (id, now.saturating_sub(24 * 60 * 60 * 1000)), |row| row.get(0),
+    ).map_err(internal)?;
+    if global {
+        return Err(StatusCode::NOT_IMPLEMENTED);
+    }
+    {
+        let mut rows = tx.prepare(
+            "SELECT i.protocol, i.port, COALESCE(i.remark,''), COALESCE(i.stream_settings,'{}'),
+                    COALESCE(i.settings,'{}'), COALESCE(c.uuid,''), COALESCE(c.password,''),
+                    COALESCE(c.limit_hwid,0), COALESCE(i.listen,''), i.node_id,
+                    COALESCE(i.share_addr_strategy,''), COALESCE(i.share_addr,''),
+                    COALESCE(c.enable,0), COALESCE(c.expiry_time,0), COALESCE(c.total_gb,0),
+                    COALESCE(t.enable,1), COALESCE(t.up,0), COALESCE(t.down,0),
+                    EXISTS(SELECT 1 FROM hosts AS h WHERE h.inbound_id=i.id),
+                    EXISTS(SELECT 1 FROM inbound_fallbacks AS f WHERE f.child_id=i.id),
+                    COALESCE(t.total,0), COALESCE(t.expiry_time,0)
+             FROM clients AS c
+             JOIN client_inbounds AS ci ON ci.client_id=c.id
+             JOIN inbounds AS i ON i.id=ci.inbound_id
+             LEFT JOIN client_traffics AS t ON t.email=c.email
+             WHERE c.sub_id=?1 AND i.enable=1 AND COALESCE(i.exclude_from_sub,0)=0
+             ORDER BY i.sub_sort_index, i.id, c.id LIMIT 513",
+        ).map_err(internal)?;
+        let mut rows = rows.query([id]).map_err(internal)?;
+        let mut count = 0;
+        while let Some(row) = rows.next().map_err(internal)? {
+            count += 1;
+            if count > 512 || row.get::<_, i64>(7).map_err(internal)? != 0
+                || row.get::<_, Option<i64>>(9).map_err(internal)?.is_some()
+                || row.get::<_, bool>(18).map_err(internal)? || row.get::<_, bool>(19).map_err(internal)?
+            {
+                return Err(StatusCode::NOT_IMPLEMENTED);
+            }
+            let listen: String = row.get(8).map_err(internal)?;
+            let mode: String = row.get(10).map_err(internal)?;
+            let advertised: String = row.get(11).map_err(internal)?;
+            if !matches!(listen.as_str(), "" | "0.0.0.0" | "::") || !matches!(mode.as_str(), "" | "node" | "custom") {
+                return Err(StatusCode::NOT_IMPLEMENTED);
+            }
+            let expires: i64 = row.get(13).map_err(internal)?;
+            let quota: i64 = row.get(14).map_err(internal)?;
+            let runtime_quota: i64 = row.get(20).map_err(internal)?;
+            let runtime_expiry: i64 = row.get(21).map_err(internal)?;
+            let used = row.get::<_, i64>(16).map_err(internal)?.saturating_add(row.get(17).map_err(internal)?);
+            if !row.get::<_, bool>(12).map_err(internal)? || !row.get::<_, bool>(15).map_err(internal)?
+                || [expires, runtime_expiry].into_iter().any(|expiry| expiry > 0 && expiry <= now)
+                || [quota, runtime_quota].into_iter().any(|limit| limit > 0 && used >= limit)
+            {
+                continue;
+            }
+            let destination = if mode == "custom" && !advertised.trim().is_empty() {
+                url::Host::parse(advertised.trim()).map_err(internal)?.to_string()
+            } else {
+                host.to_owned()
+            };
+            let protocol: String = row.get(0).map_err(internal)?;
+            let port: u16 = row.get(1).map_err(internal)?;
+            let label: String = row.get(2).map_err(internal)?;
+            let stream: String = row.get(3).map_err(internal)?;
+            let protocol_settings: String = row.get(4).map_err(internal)?;
+            let credential: String = row.get(if protocol == "trojan" { 6 } else { 5 }).map_err(internal)?;
+            output.push_str(&share_link(&protocol, &credential, &destination, port, &label,
+                &serde_json::from_str(&stream).map_err(internal)?,
+                &serde_json::from_str(&protocol_settings).map_err(internal)?)?);
+            output.push('\n');
+        }
+    }
+    if output.is_empty() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if enabled("subEncrypt", true)? {
+        Ok(BASE64.encode(output.as_bytes()))
+    } else {
+        Ok(output)
+    }
+}
+
+fn encode(input: &str, spaces_as_plus: bool) -> String {
+    use std::fmt::Write as _;
+    let mut output = String::new();
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            output.push(char::from(b));
+        } else if b == b' ' && spaces_as_plus {
+            output.push('+');
+        } else {
+            let _ = write!(output, "%{b:02X}");
+        }
+    }
+    output
+}
+
+fn text<'a>(value: &'a Value, path: &str) -> &'a str {
+    value.pointer(path).and_then(Value::as_str).unwrap_or_default()
+}
+
+fn share_link(
+    protocol: &str, credential: &str, host: &str, port: u16, label: &str,
+    stream: &Value, settings: &Value,
+) -> Result<String> {
+    let transport = text(stream, "/network");
+    let security = text(stream, "/security");
+    if credential.is_empty() || port == 0 || !matches!(protocol, "vless" | "trojan")
+        || !matches!(transport, "ws" | "grpc" | "httpupgrade")
+        || !matches!(security, "" | "none" | "tls")
+        || stream.get("finalmask").is_some_and(|mask| !mask.is_null())
+        || stream["externalProxy"].as_array().is_some_and(|entries| !entries.is_empty())
+    {
+        return Err(StatusCode::NOT_IMPLEMENTED);
+    }
+    let mut params = BTreeMap::from([("security", if security == "tls" { "tls" } else { "none" }), ("type", transport)]);
+    if protocol == "vless" {
+        let encryption = text(settings, "/encryption");
+        params.insert("encryption", if encryption.is_empty() { "none" } else { encryption });
+    }
+    if transport == "grpc" {
+        params.insert("serviceName", text(stream, "/grpcSettings/serviceName"));
+        params.insert("authority", text(stream, "/grpcSettings/authority"));
+        if stream.pointer("/grpcSettings/multiMode").and_then(Value::as_bool) == Some(true) {
+            params.insert("mode", "multi");
+        }
+    } else {
+        let transport = &stream[if transport == "ws" { "wsSettings" } else { "httpupgradeSettings" }];
+        let direct_host = text(transport, "/host");
+        let header_host = transport["headers"].as_object().and_then(|headers| headers.iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("host"))).map(|(_, value)| value)
+            .and_then(|value| value.as_str().or_else(|| value.get(0).and_then(Value::as_str))).unwrap_or_default();
+        params.insert("host", if direct_host.is_empty() { header_host } else { direct_host });
+        params.insert("path", text(transport, "/path"));
+    }
+    let alpn = stream.pointer("/tlsSettings/alpn").and_then(Value::as_array).into_iter()
+        .flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(",");
+    if security == "tls" {
+        let tls = &stream["tlsSettings"];
+        if tls["settings"].as_object().is_some_and(|options| options.keys().any(|key| key != "fingerprint")) {
+            return Err(StatusCode::NOT_IMPLEMENTED);
+        }
+        if !alpn.is_empty() { params.insert("alpn", &alpn); }
+        if tls.get("serverName").is_some() { params.insert("sni", text(tls, "/serverName")); }
+        if tls.pointer("/settings/fingerprint").is_some() { params.insert("fp", text(tls, "/settings/fingerprint")); }
+    }
+    let query = params.into_iter().map(|(key, value)| format!("{key}={}", encode(value, true)))
+        .collect::<Vec<_>>().join("&");
+    let mut result = format!("{protocol}://{}@{host}:{port}?{query}", encode(credential, false));
+    if !label.is_empty() {
+        result.push('#');
+        result.push_str(&encode(label, false));
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn stored_subscription_path_serves_existing_id_and_rejects_hwid_clients() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("panel.db");
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(r#"
+             CREATE TABLE settings (id INTEGER, key TEXT, value TEXT);
+             CREATE TABLE clients (id INTEGER, email TEXT, sub_id TEXT, uuid TEXT, password TEXT,
+                 limit_hwid INTEGER, enable INTEGER, expiry_time INTEGER, total_gb INTEGER);
+             CREATE TABLE client_inbounds (client_id INTEGER, inbound_id INTEGER);
+             CREATE TABLE inbounds (id INTEGER, protocol TEXT, port INTEGER, remark TEXT, stream_settings TEXT,
+                 settings TEXT, listen TEXT, node_id INTEGER, share_addr_strategy TEXT, share_addr TEXT,
+                 enable INTEGER, exclude_from_sub INTEGER, sub_sort_index INTEGER);
+             CREATE TABLE client_traffics (email TEXT, enable INTEGER, up INTEGER, down INTEGER,
+                 total INTEGER, expiry_time INTEGER);
+             CREATE TABLE client_global_traffics (email TEXT, updated_at INTEGER);
+             CREATE TABLE hosts (inbound_id INTEGER);
+             CREATE TABLE inbound_fallbacks (child_id INTEGER);
+             CREATE TABLE client_external_links (client_id INTEGER);
+             CREATE TABLE delegated_clients (client_id INTEGER, initial_email TEXT);
+             INSERT INTO settings VALUES (1,'subPath','/legacy/sub/'),(2,'subEncrypt','true');
+             INSERT INTO clients VALUES (4,'test','old-id','existing-uuid','',0,1,0,0);
+             INSERT INTO client_inbounds VALUES (4,7);
+             INSERT INTO inbounds VALUES (7,'vless',2083,'Office','{"network":"ws","security":"tls","wsSettings":{"path":"/fixed"}}',
+                 '{}','',NULL,'custom','cdn.example.test',1,0,1);
+        "#).unwrap();
+        let app = preview(&db_path, "example.test").unwrap();
+        let request = |path| axum::http::Request::builder().uri(path)
+            .body(axum::body::Body::empty()).unwrap();
+        let response = app.clone().oneshot(request("/legacy/sub/old-id")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let decoded = String::from_utf8(BASE64.decode(&body).unwrap()).unwrap();
+        assert_eq!(decoded, "vless://existing-uuid@cdn.example.test:2083?encryption=none&host=&path=%2Ffixed&security=tls&type=ws#Office\n");
+        assert_eq!(app.clone().oneshot(request("/legacy/sub/absent")).await.unwrap().status(), StatusCode::NOT_FOUND);
+        db.execute("UPDATE clients SET limit_hwid=1 WHERE id=4", []).unwrap();
+        assert_eq!(app.oneshot(request("/legacy/sub/old-id")).await.unwrap().status(), StatusCode::NOT_IMPLEMENTED);
+    }
+
+    #[test]
+    fn vless_ws_tls_and_trojan_grpc_keep_existing_credentials() {
+        let vless = share_link("vless", "existing-uuid", "example.test", 2083, "Office WS",
+            &json!({"network":"ws","security":"tls","wsSettings":{"path":"/custom path","headers":{"Host":"ws.example.test"}},
+                "tlsSettings":{"alpn":["http/1.1"],"serverName":"example.test","settings":{"fingerprint":"chrome"}}}),
+            &json!({}),
+        ).unwrap();
+        assert_eq!(vless, "vless://existing-uuid@example.test:2083?alpn=http%2F1.1&encryption=none&fp=chrome&host=ws.example.test&path=%2Fcustom+path&security=tls&sni=example.test&type=ws#Office%20WS");
+        let trojan = share_link("trojan", "auth/==", "[2001:db8::1]", 443, "grpc",
+            &json!({"network":"grpc","security":"tls","grpcSettings":{"serviceName":"office","multiMode":true}}), &json!({}),
+        ).unwrap();
+        assert!(trojan.starts_with("trojan://auth%2F%3D%3D@[2001:db8::1]:443?"));
+        assert!(trojan.contains("mode=multi"));
+        assert_eq!(share_link("vless", "id", "example.test", 443, "", &json!({"network":"ws","security":"reality"}), &json!({})), Err(StatusCode::NOT_IMPLEMENTED));
+    }
+}
