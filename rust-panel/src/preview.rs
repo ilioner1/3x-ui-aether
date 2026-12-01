@@ -63,29 +63,29 @@ pub fn router(database: &Path, dist: &Path) -> Result<Router, Box<dyn std::error
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Unsupported panel base path").into());
     }
     let base = if path.is_empty() { "/".to_owned() } else { format!("/{path}/") };
+    let route = |suffix: &str| format!("{base}{suffix}");
     let app = Router::new()
-        .route("/", get(index))
-        .route("/login", post(login))
-        .route("/logout", post(logout))
-        .route("/csrf-token", get(csrf_token))
-        .route("/getTwoFactorEnable", post(two_factor_enabled))
-        .route("/panel", get(panel))
-        .route("/panel/", get(panel))
-        .route("/panel/api", any(unimplemented_api))
-        .route("/panel/api/{*path}", any(unimplemented_api))
-        .route("/panel/{*path}", get(panel))
-        .nest_service("/assets", ServeDir::new(dist.join("assets")))
-        .nest_service("/icons", ServeDir::new(dist.join("icons")))
-        .layer(DefaultBodyLimit::max(16 * 1024))
+        .route(&base, get(index))
+        .route(&route("login"), post(login))
+        .route(&route("logout"), post(logout))
+        .route(&route("csrf-token"), get(csrf_token))
+        .route(&route("getTwoFactorEnable"), post(two_factor_enabled))
+        .route(&route("panel"), get(panel))
+        .route(&route("panel/"), get(panel))
+        .route(&route("panel/api"), any(unimplemented_api))
+        .route(&route("panel/api/{*path}"), any(unimplemented_api))
+        .route(&route("panel/{*path}"), get(panel))
+        .nest_service(&route("assets"), ServeDir::new(dist.join("assets")))
+        .nest_service(&route("icons"), ServeDir::new(dist.join("icons")));
+    let app = if path.is_empty() { app } else {
+        let destination = base.clone();
+        app.route(base.trim_end_matches('/'), get(move || async move { Redirect::temporary(&destination) }))
+    };
+    Ok(app.layer(DefaultBodyLimit::max(16 * 1024))
         .with_state(Preview {
             database, dist, base: base.clone(), sessions: Arc::new(Mutex::new(HashMap::new())),
             last_login: Arc::new(Mutex::new(None)),
-        });
-    if path.is_empty() {
-        Ok(app)
-    } else {
-        Ok(Router::new().nest(base.trim_end_matches('/'), app))
-    }
+        }))
 }
 
 async fn index(State(state): State<Preview>, headers: HeaderMap) -> HttpResult<Response> {
