@@ -15,17 +15,20 @@ pub(crate) struct CreateClient {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct NewClient {
     email: String,
     #[serde(default)] sub_id: String,
     #[serde(default)] id: String,
+    #[serde(default)] uuid: String,
     #[serde(default)] password: String,
     #[serde(default)] auth: String,
     #[serde(default)] comment: String,
     #[serde(default = "enabled")] enable: bool,
-    #[serde(default)] total_gb: i64,
+    #[serde(default, rename = "totalGB", alias = "totalGb")] total_gb: i64,
     #[serde(default)] expiry_time: i64,
+    #[serde(default)] tg_id: i64,
+    #[serde(flatten)] additional: serde_json::Map<String, Value>,
 }
 
 fn enabled() -> bool { true }
@@ -69,6 +72,22 @@ fn existing_id(db: &Connection, email: &str) -> Result<Option<i64>> {
 
 pub(crate) fn create(db: &mut Connection, binary: &Path, input: CreateClient, now_ms: i64) -> Result<()> {
     let mut client = input.client;
+    if client.id.is_empty() {
+        client.id = std::mem::take(&mut client.uuid);
+    }
+    let valid_defaults = client.additional.iter().all(|(key, value)| match key.as_str() {
+        "flow" | "group" => value.is_null() || value.as_str() == Some(""),
+        "clientHostRuleIds" => value.is_null() || value.as_array().is_some_and(Vec::is_empty),
+        "reverse" => value.is_null(),
+        "security" => matches!(value.as_str(), Some("" | "auto")),
+        "trafficReset" => matches!(value.as_str(), Some("" | "never")),
+        "trafficResetDay" => matches!(value.as_i64(), Some(0 | 1)),
+        "limitIp" | "limitHwid" | "reset" | "resetDay" | "resetWeekday" | "resetMax" => value.as_i64() == Some(0),
+        _ => false,
+    });
+    if !valid_defaults || (!client.uuid.is_empty() && client.uuid != client.id) || client.tg_id < 0 {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
     if !valid_key(&client.email) || (!client.sub_id.is_empty() && !valid_key(&client.sub_id))
         || client.total_gb < 0 || client.comment.len() > 4096
     {
@@ -105,7 +124,7 @@ pub(crate) fn create(db: &mut Connection, binary: &Path, input: CreateClient, no
         let mut entry = json!({
             "email": client.email, "subId": client.sub_id, "totalGB": client.total_gb,
             "expiryTime": client.expiry_time, "enable": client.enable, "comment": client.comment,
-            "created_at":now_ms, "updated_at":now_ms,
+            "created_at":now_ms, "updated_at":now_ms, "tgId":client.tg_id,
         });
         let (key, secret) = match protocol.as_str() {
             "vless" | "vmess" => {
@@ -130,10 +149,10 @@ pub(crate) fn create(db: &mut Connection, binary: &Path, input: CreateClient, no
         changes.push((*inbound, settings.to_string()));
     }
     tx.execute(
-        "INSERT INTO clients (email,sub_id,uuid,password,auth,comment,enable,total_gb,expiry_time,created_at,updated_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)",
+        "INSERT INTO clients (email,sub_id,uuid,password,auth,comment,enable,total_gb,expiry_time,created_at,updated_at,tg_id)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10,?11)",
         params![client.email,client.sub_id,client.id,client.password,client.auth,client.comment,
-            client.enable,client.total_gb,client.expiry_time,now_ms],
+            client.enable,client.total_gb,client.expiry_time,now_ms,client.tg_id],
     ).map_err(internal)?;
     let id = tx.last_insert_rowid();
     for (inbound, settings) in changes {
@@ -304,7 +323,9 @@ if grep -q rejected "$4"; then exit 13; fi
              CREATE TABLE node_client_traffics (email TEXT);"
         ).unwrap();
         let request = |email| serde_json::from_value(json!({
-            "client":{"email":email,"totalGB":4294967296_i64},"inboundIds":[1,2,2]
+            "client":{"email":email,"totalGB":4294967296_i64,"reverse":null,
+                "trafficReset":"never","trafficResetDay":1,"security":"auto","limitIp":0,"limitHwid":0,
+                "clientHostRuleIds":[],"tgId":18},"inboundIds":[1,2,2]
         })).unwrap();
         assert_eq!(create(&mut db, &binary, request("rejected"), 1000), Err(StatusCode::UNPROCESSABLE_ENTITY));
         for table in ["clients", "client_inbounds", "client_traffics"] {
