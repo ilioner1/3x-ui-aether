@@ -34,12 +34,15 @@ struct NewClient {
 fn enabled() -> bool { true }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct EditClient {
     email: Option<String>,
     comment: Option<String>,
     tg_id: Option<i64>,
     enable: Option<bool>,
+    #[serde(rename = "totalGB", alias = "totalGb")] total_gb: Option<i64>,
+    expiry_time: Option<i64>,
+    #[serde(flatten)] additional: serde_json::Map<String, Value>,
 }
 
 fn invalid<T>(_: T) -> StatusCode { StatusCode::UNPROCESSABLE_ENTITY }
@@ -75,16 +78,7 @@ pub(crate) fn create(db: &mut Connection, binary: &Path, input: CreateClient, no
     if client.id.is_empty() {
         client.id = std::mem::take(&mut client.uuid);
     }
-    let valid_defaults = client.additional.iter().all(|(key, value)| match key.as_str() {
-        "flow" | "group" => value.is_null() || value.as_str() == Some(""),
-        "clientHostRuleIds" => value.is_null() || value.as_array().is_some_and(Vec::is_empty),
-        "reverse" => value.is_null(),
-        "security" => matches!(value.as_str(), Some("" | "auto")),
-        "trafficReset" => matches!(value.as_str(), Some("" | "never")),
-        "trafficResetDay" => matches!(value.as_i64(), Some(0 | 1)),
-        "limitIp" | "limitHwid" | "reset" | "resetDay" | "resetWeekday" | "resetMax" => value.as_i64() == Some(0),
-        _ => false,
-    });
+    let valid_defaults = client.additional.iter().all(|(key, value)| is_ui_default(key, value));
     if !valid_defaults || (!client.uuid.is_empty() && client.uuid != client.id) || client.tg_id < 0 {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
@@ -169,16 +163,46 @@ pub(crate) fn create(db: &mut Connection, binary: &Path, input: CreateClient, no
     tx.commit().map_err(internal)
 }
 
+fn is_ui_default(key: &str, value: &Value) -> bool {
+    match key {
+        "flow" | "group" => value.is_null() || value.as_str() == Some(""),
+        "clientHostRuleIds" => value.is_null() || value.as_array().is_some_and(Vec::is_empty),
+        "reverse" => value.is_null(),
+        "security" => matches!(value.as_str(), Some("" | "auto")),
+        "trafficReset" => matches!(value.as_str(), Some("" | "never")),
+        "trafficResetDay" => matches!(value.as_i64(), Some(0 | 1)),
+        "limitIp" | "limitHwid" | "reset" | "resetDay" | "resetWeekday" | "resetMax" => value.as_i64() == Some(0),
+        _ => false,
+    }
+}
+
+
 pub(crate) fn edit(db: &mut Connection, binary: &Path, email: &str, input: EditClient, now_ms: i64) -> Result<()> {
     if input.email.as_deref().is_some_and(|new| new != email)
         || input.comment.as_deref().is_some_and(|comment| comment.len() > 4096)
         || input.tg_id.is_some_and(|id| id < 0)
-        || (input.comment.is_none() && input.tg_id.is_none() && input.enable.is_none())
+        || input.total_gb.is_some_and(|quota| quota < 0)
+        || (input.comment.is_none() && input.tg_id.is_none() && input.enable.is_none()
+            && input.total_gb.is_none() && input.expiry_time.is_none())
     {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(internal)?;
     let id = existing_id(&tx, email)?.ok_or(StatusCode::NOT_FOUND)?;
+    let stored: (String, String, String, String) = tx.query_row(
+        "SELECT COALESCE(sub_id,''), COALESCE(uuid,''), COALESCE(password,''), COALESCE(auth,'')
+         FROM clients WHERE id=?1", [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+    ).map_err(internal)?;
+    if input.additional.iter().any(|(key, value)| {
+        let old = match key.as_str() {
+            "subId" => &stored.0, "id" | "uuid" => &stored.1,
+            "password" => &stored.2, "auth" => &stored.3,
+            _ => return !is_ui_default(key, value),
+        };
+        value.as_str() != Some(old.as_str())
+    }) {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
     let changes = {
         let mut query = tx.prepare(
             "SELECT i.id, COALESCE(i.settings,'') FROM client_inbounds AS ci
@@ -198,6 +222,8 @@ pub(crate) fn edit(db: &mut Connection, binary: &Path, email: &str, input: EditC
                     if let Some(comment) = &input.comment { peer["comment"] = comment.clone().into(); }
                     if let Some(tg_id) = input.tg_id { peer["tgId"] = tg_id.into(); }
                     if let Some(enable) = input.enable { peer["enable"] = enable.into(); }
+                    if let Some(quota) = input.total_gb { peer["totalGB"] = quota.into(); }
+                    if let Some(expiry) = input.expiry_time { peer["expiryTime"] = expiry.into(); }
                     peer["updated_at"] = now_ms.into();
                     changed = true;
                 }
@@ -207,10 +233,15 @@ pub(crate) fn edit(db: &mut Connection, binary: &Path, email: &str, input: EditC
         writes
     };
     tx.execute("UPDATE clients SET comment=COALESCE(?2,comment), tg_id=COALESCE(?3,tg_id),
-                enable=COALESCE(?4,enable), updated_at=?5 WHERE id=?1",
-        params![id,input.comment,input.tg_id,input.enable,now_ms]).map_err(internal)?;
-    if let Some(enable) = input.enable {
-        tx.execute("UPDATE client_traffics SET enable=?2 WHERE email=?1", (email,enable)).map_err(internal)?;
+                enable=COALESCE(?4,enable), total_gb=COALESCE(?5,total_gb),
+                expiry_time=COALESCE(?6,expiry_time), updated_at=?7 WHERE id=?1",
+        params![id,input.comment,input.tg_id,input.enable,input.total_gb,input.expiry_time,now_ms]).map_err(internal)?;
+    if input.enable.is_some() || input.total_gb.is_some() || input.expiry_time.is_some() {
+        tx.execute(
+            "UPDATE client_traffics SET enable=COALESCE(?2,enable), total=COALESCE(?3,total),
+                 expiry_time=COALESCE(?4,expiry_time) WHERE email=?1",
+            (email,input.enable,input.total_gb,input.expiry_time),
+        ).map_err(internal)?;
     }
     for change in changes {
         tx.execute("UPDATE inbounds SET settings=?2 WHERE id=?1", change).map_err(internal)?;
@@ -342,9 +373,15 @@ if grep -q rejected "$4"; then exit 13; fi
         let config = crate::runtime_config::render_now(&db).unwrap();
         assert_eq!(config["inbounds"][0]["settings"]["clients"][0]["id"], original.0);
         assert_eq!(config["inbounds"][1]["settings"]["clients"][0]["id"], original.0);
-        let patch = serde_json::from_value(json!({"comment":"staff","tgId":25,"enable":false})).unwrap();
+        let patch = serde_json::from_value(json!({
+            "comment":"staff","tgId":25,"enable":false,"totalGB":1600,"expiryTime":1234567890000_i64,
+            "id":original.0,"uuid":original.0,"subId":original.1,"trafficReset":"never"
+        })).unwrap();
         edit(&mut db, &binary, "existing", patch, 2000).unwrap();
         assert_eq!(identity(&db), original);
+        let limits = db.query_row("SELECT total,expiry_time FROM client_traffics WHERE email='existing'",
+            [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).unwrap();
+        assert_eq!(limits, (1600, 1234567890000));
         let config = crate::runtime_config::render_now(&db).unwrap();
         assert_eq!(config["inbounds"][0]["settings"]["clients"], json!([]));
         assert_eq!(config["inbounds"][1]["settings"]["clients"], json!([]));
