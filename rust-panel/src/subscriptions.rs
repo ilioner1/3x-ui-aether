@@ -120,7 +120,7 @@ fn render(db: &mut Connection, id: &str, host: &str) -> Result<(String, HeaderMa
                     COALESCE(t.enable,1), COALESCE(t.up,0), COALESCE(t.down,0),
                     EXISTS(SELECT 1 FROM hosts AS h WHERE h.inbound_id=i.id),
                     EXISTS(SELECT 1 FROM inbound_fallbacks AS f WHERE f.child_id=i.id),
-                    COALESCE(t.total,0), COALESCE(t.expiry_time,0), COALESCE(ci.flow_override,''), COALESCE(i.disable_flow,0), COALESCE(c.security,'')
+                    COALESCE(t.total,0), COALESCE(t.expiry_time,0), COALESCE(ci.flow_override,''), COALESCE(i.disable_flow,0), COALESCE(c.security,''), COALESCE(c.auth,'')
              FROM clients AS c
              JOIN client_inbounds AS ci ON ci.client_id=c.id
              JOIN inbounds AS i ON i.id=ci.inbound_id
@@ -165,7 +165,11 @@ fn render(db: &mut Connection, id: &str, host: &str) -> Result<(String, HeaderMa
             let label: String = row.get(2).map_err(internal)?;
             let stream: String = row.get(3).map_err(internal)?;
             let protocol_settings: String = row.get(4).map_err(internal)?;
-            let credential: String = row.get(if protocol == "trojan" { 6 } else { 5 }).map_err(internal)?;
+            let credential: String = row.get(match protocol.as_str() {
+                "trojan" | "shadowsocks" => 6,
+                "hysteria" => 25,
+                _ => 5,
+            }).map_err(internal)?;
             let flow: String = row.get(22).map_err(internal)?;
             let disable_flow: bool = row.get(23).map_err(internal)?;
             let stream = serde_json::from_str(&stream).map_err(internal)?;
@@ -173,6 +177,8 @@ fn render(db: &mut Connection, id: &str, host: &str) -> Result<(String, HeaderMa
             let link = if protocol == "vmess" {
                 let security: String = row.get(24).map_err(internal)?;
                 vmess_link(&credential, &destination, port, &label, &stream, &security)?
+            } else if protocol == "shadowsocks" || protocol == "hysteria" {
+                supported_native_link(&protocol, &credential, &destination, port, &label, &stream, &settings)?
             } else {
                 share_link(&protocol, &credential, &destination, port, &label,
                     &stream, &settings, id, if disable_flow { "" } else { &flow })?
@@ -242,6 +248,87 @@ fn metadata(db: &Connection, id: &str, now: i64) -> Result<HeaderMap> {
         }
     }
     Ok(headers)
+}
+
+fn supported_native_link(
+    protocol: &str, credential: &str, host: &str, port: u16, label: &str,
+    stream: &Value, settings: &Value,
+) -> Result<String> {
+    if credential.is_empty() || port == 0
+        || stream["externalProxy"].as_array().is_some_and(|entries| !entries.is_empty())
+    {
+        return Err(StatusCode::NOT_IMPLEMENTED);
+    }
+    let network = text(stream, "/network");
+    let security = text(stream, "/security");
+    let mut params: BTreeMap<&str, &str> = BTreeMap::new();
+    let scheme;
+    let user;
+    if protocol == "shadowsocks" {
+        if !matches!(network, "" | "tcp") || !matches!(security, "" | "none" | "tls")
+            || !matches!(text(stream, "/tcpSettings/header/type"), "" | "none")
+            || stream.get("finalmask").is_some_and(|value| !value.is_null())
+        {
+            return Err(StatusCode::NOT_IMPLEMENTED);
+        }
+        let method = text(settings, "/method");
+        if method.is_empty() || matches!(method, "none" | "plain") {
+            return Err(StatusCode::NOT_IMPLEMENTED);
+        }
+        user = if method.starts_with("2022") {
+            let server = text(settings, "/password");
+            if server.is_empty() {
+                return Err(StatusCode::NOT_IMPLEMENTED);
+            }
+            format!("{}:{}:{}", encode(method, true), encode(server, true), encode(credential, true))
+        } else {
+            data_encoding::BASE64URL_NOPAD.encode(format!("{method}:{credential}").as_bytes())
+        };
+        scheme = "ss";
+        params.insert("type", network);
+    } else {
+        scheme = if settings["version"].as_i64() == Some(1) { "hysteria" } else { "hysteria2" };
+        if !matches!(security, "" | "tls") {
+            return Err(StatusCode::NOT_IMPLEMENTED);
+        }
+        user = encode(credential, false);
+        if let Some(mask) = stream.get("finalmask").filter(|value| !value.is_null()) {
+            let mask = mask.as_object().ok_or(StatusCode::NOT_IMPLEMENTED)?;
+            let udp = mask.get("udp").and_then(Value::as_array).ok_or(StatusCode::NOT_IMPLEMENTED)?;
+            if mask.keys().any(|key| key != "udp") || udp.len() != 1
+                || udp[0]["type"] != "salamander"
+            {
+                return Err(StatusCode::NOT_IMPLEMENTED);
+            }
+            let options = udp[0]["settings"].as_object().ok_or(StatusCode::NOT_IMPLEMENTED)?;
+            let password = text(&udp[0], "/settings/password");
+            if password.is_empty() || options.keys().any(|field| field != "password") {
+                return Err(StatusCode::NOT_IMPLEMENTED);
+            }
+            params.insert("obfs", "salamander");
+            params.insert("obfs-password", password);
+        }
+    }
+    let alpn = stream.pointer("/tlsSettings/alpn").and_then(Value::as_array).into_iter()
+        .flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(",");
+    if protocol == "hysteria" || security == "tls" {
+        params.insert("security", "tls");
+        let tls = &stream["tlsSettings"];
+        if tls["settings"].as_object().is_some_and(|options| options.keys().any(|key| key != "fingerprint")) {
+            return Err(StatusCode::NOT_IMPLEMENTED);
+        }
+        if !alpn.is_empty() { params.insert("alpn", &alpn); }
+        if tls.get("serverName").is_some() { params.insert("sni", text(tls, "/serverName")); }
+        if tls.pointer("/settings/fingerprint").is_some() { params.insert("fp", text(tls, "/settings/fingerprint")); }
+    }
+    let query = params.into_iter().map(|(key, value)| format!("{key}={}", encode(value, true)))
+        .collect::<Vec<_>>().join("&");
+    let mut result = format!("{scheme}://{user}@{host}:{port}?{query}");
+    if !label.is_empty() {
+        result.push('#');
+        result.push_str(&encode(label, false));
+    }
+    Ok(result)
 }
 
 fn vmess_link(
@@ -421,7 +508,7 @@ mod tests {
         db.execute_batch(r#"
              CREATE TABLE settings (id INTEGER, key TEXT, value TEXT);
              CREATE TABLE clients (id INTEGER, email TEXT, sub_id TEXT, uuid TEXT, password TEXT,
-                 limit_hwid INTEGER, enable INTEGER, expiry_time INTEGER, total_gb INTEGER, security TEXT);
+                 limit_hwid INTEGER, enable INTEGER, expiry_time INTEGER, total_gb INTEGER, security TEXT, auth TEXT);
              CREATE TABLE client_inbounds (client_id INTEGER, inbound_id INTEGER, flow_override TEXT);
              CREATE TABLE inbounds (id INTEGER, protocol TEXT, port INTEGER, remark TEXT, stream_settings TEXT,
                  settings TEXT, listen TEXT, node_id INTEGER, share_addr_strategy TEXT, share_addr TEXT,
@@ -435,7 +522,7 @@ mod tests {
              CREATE TABLE delegated_clients (client_id INTEGER, initial_email TEXT);
              INSERT INTO settings VALUES (1,'subPath','/legacy/sub/'),(2,'subEncrypt','true'),
                  (3,'subTitle','Existing profile'),(4,'subUpdates','5');
-             INSERT INTO clients VALUES (4,'test','old-id','existing-uuid','',0,1,0,0,'');
+             INSERT INTO clients VALUES (4,'test','old-id','existing-uuid','',0,1,0,0,'','');
              INSERT INTO client_inbounds VALUES (4,7,'');
              INSERT INTO client_traffics VALUES ('test',1,5,8,150,0);
              INSERT INTO inbounds VALUES (7,'vless',2083,'Office','{"network":"ws","security":"tls","wsSettings":{"path":"/fixed"}}',
@@ -455,6 +542,20 @@ mod tests {
         assert_eq!(app.clone().oneshot(request("/legacy/sub/absent")).await.unwrap().status(), StatusCode::NOT_FOUND);
         db.execute("UPDATE clients SET limit_hwid=1 WHERE id=4", []).unwrap();
         assert_eq!(app.oneshot(request("/legacy/sub/old-id")).await.unwrap().status(), StatusCode::NOT_IMPLEMENTED);
+    }
+
+    #[test]
+    fn native_shadowsocks_and_hysteria_links_preserve_credentials() {
+        let ss = supported_native_link("shadowsocks", "client/==", "example.test", 443, "office",
+            &json!({"network":"tcp"}), &json!({"method":"2022-blake3-aes-128-gcm","password":"server/=="}),
+        ).unwrap();
+        assert_eq!(ss, "ss://2022-blake3-aes-128-gcm:server%2F%3D%3D:client%2F%3D%3D@example.test:443?type=tcp#office");
+        let hy2 = supported_native_link("hysteria", "existing/auth", "example.test", 443, "office",
+            &json!({"security":"tls","tlsSettings":{"alpn":["h3"],"serverName":"sni.example.test"},
+                "finalmask":{"udp":[{"type":"salamander","settings":{"password":"used password"}}]}}),
+            &json!({"version":2}),
+        ).unwrap();
+        assert_eq!(hy2,"hysteria2://existing%2Fauth@example.test:443?alpn=h3&obfs=salamander&obfs-password=used+password&security=tls&sni=sni.example.test#office");
     }
 
     #[test]
