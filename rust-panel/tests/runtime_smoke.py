@@ -108,6 +108,36 @@ with socket.socket() as listener:
                 INSERT INTO inbounds VALUES (9, 'old-inbound');
                 INSERT INTO client_inbounds VALUES (4, 9);
             """)
+        with sqlite3.connect(database) as db:
+            db.executescript("""
+                ALTER TABLE inbounds ADD COLUMN listen TEXT;
+                ALTER TABLE inbounds ADD COLUMN port INTEGER;
+                ALTER TABLE inbounds ADD COLUMN protocol TEXT;
+                ALTER TABLE inbounds ADD COLUMN settings TEXT;
+                ALTER TABLE inbounds ADD COLUMN stream_settings TEXT;
+                ALTER TABLE inbounds ADD COLUMN sniffing TEXT;
+                ALTER TABLE inbounds ADD COLUMN disable_flow INTEGER;
+                ALTER TABLE inbounds ADD COLUMN node_id INTEGER;
+                ALTER TABLE inbounds ADD COLUMN enable INTEGER;
+                ALTER TABLE delegated_clients ADD COLUMN client_id INTEGER;
+                CREATE TABLE outbound_subscriptions (enabled INTEGER);
+                CREATE TABLE inbound_fallbacks (id INTEGER);
+                CREATE TABLE nodes (id INTEGER);
+                UPDATE inbounds SET listen='127.0.0.1', protocol='mixed',
+                    settings='{"auth":"noauth"}', enable=1 WHERE id=9;
+            """)
+            db.execute("UPDATE inbounds SET port=? WHERE id=9", (available_port(),))
+            template = json.loads(original)
+            template["inbounds"] = []
+            template["routing"]["rules"][0]["inboundTag"] = ["old-inbound"]
+            template["routing"]["rules"].append({
+                "type": "field", "inboundTag": ["old-inbound"], "outboundTag": "no-such-outbound",
+                "enabled": False, "comment": "must stay stored but never applied",
+            })
+            db.execute("INSERT INTO settings VALUES (1,'xrayTemplateConfig',?)", (json.dumps(template),))
+        subprocess.run([panel, "check-xray-from-sqlite", database, xray], check=True, timeout=30)
+        with sqlite3.connect(database) as db:
+            assert json.loads(db.execute("SELECT value FROM settings WHERE id=1").fetchone()[0]) == template
         staged = path / "candidate"
         stage = [panel, "stage-upgrade", database, xray, config, staged]
         subprocess.run(stage, check=True, timeout=30)

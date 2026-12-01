@@ -1,10 +1,13 @@
 use std::{env, fs, path::Path, process::ExitCode};
 
-use xui_rust_panel::{migration, preflight::{compare_sqlite, inspect_sqlite}, preview, subscriptions, xray};
+use xui_rust_panel::{migration, preflight::{compare_sqlite, inspect_sqlite}, preview, runtime_config, subscriptions, xray};
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let result: Result<(), Box<dyn std::error::Error>> = match args.as_slice() {
+        [command, database, binary] if command == "check-xray-from-sqlite" => {
+            check_xray_from_sqlite(Path::new(database), Path::new(binary))
+        }
         [command, database] if command == "inspect-sqlite" => {
             inspect_sqlite(Path::new(database)).map(|inventory| println!("{inventory:#?}"))
         }
@@ -36,6 +39,7 @@ fn main() -> ExitCode {
         _ => {
             eprintln!("Usage: xui-rust-panel inspect-sqlite <database-copy>");
             eprintln!("       xui-rust-panel check-xray <xray-binary> <config-copy>");
+            eprintln!("       xui-rust-panel check-xray-from-sqlite <database-copy> <xray-binary>");
             #[cfg(unix)]
             eprintln!("       xui-rust-panel run-xray <xray> <aether> <aether-state> <private-runtime-dir> <exported-config>");
             #[cfg(target_os = "linux")]
@@ -133,4 +137,12 @@ fn run_xray(
             }
         }
     })
+}
+
+fn check_xray_from_sqlite(database: &Path, binary: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let value = runtime_config::from_sqlite(database)?;
+    let scratch = tempfile::tempdir()?;
+    xray::check(binary, scratch.path(), "live", value)?;
+    println!("Xray accepted the configuration rendered from SQLite.");
+    Ok(())
 }
