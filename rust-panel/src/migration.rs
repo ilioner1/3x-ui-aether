@@ -66,6 +66,40 @@ pub(crate) fn stage_preview_sqlite(source: &Path, destination: &Path) -> Result<
     Ok(())
 }
 
+/// Prepare a Linux upgrade directory without opening any service listeners.
+#[cfg(target_os = "linux")]
+pub fn stage_upgrade(
+    source: &Path,
+    xray_binary: &Path,
+    exported_config: &Path,
+    destination: &Path,
+) -> Result<(), Box<dyn Error>> {
+    use nix::fcntl::{renameat2, RenameFlags};
+    use std::fs;
+
+    let parent = destination.parent().filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let candidate = tempfile::Builder::new().prefix(".xui-upgrade-").tempdir_in(parent)?;
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(candidate.path(), fs::Permissions::from_mode(0o700))?;
+
+    stage_sqlite(source, &candidate.path().join("x-ui.db"))?;
+    let raw = fs::read(exported_config)?;
+    let config = serde_json::from_slice(&raw)?;
+    crate::xray::check(xray_binary, candidate.path(), "live", config)?;
+    let buffer = NamedTempFile::new_in(candidate.path())?;
+    use std::io::Write as _;
+    buffer.as_file().write_all(&raw)?;
+    buffer.as_file().sync_all()?;
+    buffer.persist_noclobber(candidate.path().join("xray-source.json"))?;
+    fs::File::open(candidate.path())?.sync_all()?;
+
+    renameat2(None, candidate.path(), None, destination, RenameFlags::RENAME_NOREPLACE)
+        .map_err(|error| io::Error::from_raw_os_error(error as i32))?;
+    fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

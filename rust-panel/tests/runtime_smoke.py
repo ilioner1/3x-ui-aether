@@ -1,6 +1,7 @@
 import json
 import pathlib
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -92,7 +93,28 @@ with socket.socket() as listener:
             }]},
         }), encoding="utf-8")
         original = config.read_bytes()
-        args = [panel, "run-xray", xray, aether, path / "aether-state", work, config]
+        database = path / "legacy.db"
+        with sqlite3.connect(database) as db:
+            db.executescript("""
+                CREATE TABLE settings (id INTEGER, key TEXT, value TEXT);
+                CREATE TABLE users (id INTEGER);
+                CREATE TABLE clients (id INTEGER, sub_id TEXT);
+                CREATE TABLE inbounds (id INTEGER, tag TEXT);
+                CREATE TABLE client_inbounds (client_id INTEGER, inbound_id INTEGER);
+                CREATE TABLE delegated_admins (id INTEGER, quota_bytes INTEGER);
+                CREATE TABLE delegated_groups (id INTEGER);
+                CREATE TABLE delegated_clients (id INTEGER);
+                INSERT INTO clients VALUES (4, 'old-subscription');
+                INSERT INTO inbounds VALUES (9, 'old-inbound');
+                INSERT INTO client_inbounds VALUES (4, 9);
+            """)
+        staged = path / "candidate"
+        stage = [panel, "stage-upgrade", database, xray, config, staged]
+        subprocess.run(stage, check=True, timeout=30)
+        subprocess.run([panel, "compare-sqlite", database, staged / "x-ui.db"], check=True, timeout=30)
+        assert (staged / "xray-source.json").read_bytes() == original
+        assert subprocess.run(stage, timeout=30).returncode != 0
+        args = [panel, "run-xray", xray, aether, path / "aether-state", work, staged / "xray-source.json"]
         with subprocess.Popen(args) as runtime:
             try:
                 with wait_ready(runtime, port) as sock:
