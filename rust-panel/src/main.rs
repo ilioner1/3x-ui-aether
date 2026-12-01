@@ -1,6 +1,6 @@
 use std::{env, fs, path::Path, process::ExitCode};
 
-use xui_rust_panel::{preflight::{compare_sqlite, inspect_sqlite}, xray};
+use xui_rust_panel::{preflight::{compare_sqlite, inspect_sqlite}, preview, xray};
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
@@ -10,10 +10,12 @@ fn main() -> ExitCode {
         }
         [command, binary, config] if command == "check-xray" => check_xray(binary.as_ref(), config.as_ref()),
         [command, before, after] if command == "compare-sqlite" => compare_databases(before.as_ref(), after.as_ref()),
+        [command, database, dist] if command == "serve-preview" => serve_preview(database.as_ref(), dist.as_ref()),
         _ => {
             eprintln!("Usage: xui-rust-panel inspect-sqlite <database-copy>");
             eprintln!("       xui-rust-panel check-xray <xray-binary> <config-copy>");
             eprintln!("       xui-rust-panel compare-sqlite <before-copy> <after-copy>");
+            eprintln!("       xui-rust-panel serve-preview <database-copy> <built-ui>");
             return ExitCode::from(2);
         }
     };
@@ -24,6 +26,16 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn serve_preview(database: &Path, dist: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let app = preview::router(database, dist)?;
+    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        println!("Read-only UI preview listening on http://{}", listener.local_addr()?);
+        axum::serve(listener, app).await?;
+        Ok(())
+    })
 }
 
 fn compare_databases(before: &Path, after: &Path) -> Result<(), Box<dyn std::error::Error>> {

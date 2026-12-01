@@ -1,0 +1,408 @@
+use std::{
+    collections::HashMap,
+    fmt::Write,
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    extract::{DefaultBodyLimit, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{Html, IntoResponse, Redirect, Response},
+    routing::{any, get, post},
+    Json, Router,
+};
+use hmac::{Hmac, Mac};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha1::Sha1;
+use subtle::ConstantTimeEq;
+use tower_http::services::ServeDir;
+
+const COOKIE: &str = "xui_rust_preview";
+const SESSION_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_SESSIONS: usize = 2048;
+type HttpResult<T> = Result<T, StatusCode>;
+
+#[derive(Clone)]
+struct Preview {
+    database: PathBuf,
+    dist: PathBuf,
+    base: String,
+    sessions: Arc<Mutex<HashMap<String, Session>>>,
+    last_login: Arc<Mutex<Option<Instant>>>,
+}
+
+struct Session {
+    csrf: String,
+    owner: Option<(i64, i64)>,
+    expires: Instant,
+}
+
+pub fn router(database: &Path, dist: &Path) -> Result<Router, Box<dyn std::error::Error>> {
+    let database = database.canonicalize()?;
+    let dist = dist.canonicalize()?;
+    for file in ["index.html", "login.html"] {
+        if !dist.join(file).is_file() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "Missing existing UI build").into());
+        }
+    }
+    let db = open_database(&database)?;
+    if enabled(&db, "ldapEnable")? {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "LDAP is not supported by the preview").into());
+    }
+    let base = setting(&db, "webBasePath")?.unwrap_or_default();
+    let path = base.trim_matches('/');
+    if !path.is_empty() && path.split('/').any(|part| {
+        part.is_empty() || part == "." || part == ".." ||
+            !part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'~'))
+    }) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Unsupported panel base path").into());
+    }
+    let base = if path.is_empty() { "/".to_owned() } else { format!("/{path}/") };
+    let app = Router::new()
+        .route("/", get(index))
+        .route("/login", post(login))
+        .route("/logout", post(logout))
+        .route("/csrf-token", get(csrf_token))
+        .route("/getTwoFactorEnable", post(two_factor_enabled))
+        .route("/panel", get(panel))
+        .route("/panel/", get(panel))
+        .route("/panel/api", any(unimplemented_api))
+        .route("/panel/api/{*path}", any(unimplemented_api))
+        .route("/panel/{*path}", get(panel))
+        .nest_service("/assets", ServeDir::new(dist.join("assets")))
+        .nest_service("/icons", ServeDir::new(dist.join("icons")))
+        .layer(DefaultBodyLimit::max(16 * 1024))
+        .with_state(Preview {
+            database, dist, base: base.clone(), sessions: Arc::new(Mutex::new(HashMap::new())),
+            last_login: Arc::new(Mutex::new(None)),
+        });
+    if path.is_empty() {
+        Ok(app)
+    } else {
+        Ok(Router::new().nest(base.trim_end_matches('/'), app))
+    }
+}
+
+async fn index(State(state): State<Preview>, headers: HeaderMap) -> HttpResult<Response> {
+    if logged_in(&state, &headers).await? {
+        return Ok(Redirect::temporary(&format!("{}panel/", state.base)).into_response());
+    }
+    page(&state, &headers, "login.html").await
+}
+
+async fn panel(State(state): State<Preview>, headers: HeaderMap) -> HttpResult<Response> {
+    if !logged_in(&state, &headers).await? {
+        return Ok(Redirect::temporary(&state.base).into_response());
+    }
+    page(&state, &headers, "index.html").await
+}
+
+async fn page(state: &Preview, headers: &HeaderMap, name: &str) -> HttpResult<Response> {
+    let (session, csrf, is_new) = session_or_new(state, headers)?;
+    let path = state.dist.join(name);
+    let body = tokio::task::spawn_blocking(move || std::fs::read_to_string(path))
+        .await.map_err(internal)?.map_err(internal)?;
+    let body = body
+        .replace("src=\"/assets/", &format!("src=\"{}assets/", state.base))
+        .replace("href=\"/assets/", &format!("href=\"{}assets/", state.base));
+    let inject = format!(
+        "<script data-cfasync=\"false\">window.X_UI_BASE_PATH=\"{}\";window.X_UI_DB_TYPE=\"sqlite\";</script>\
+         <meta name=\"base-path\" content=\"{}\"><meta name=\"csrf-token\" content=\"{}\"></head>",
+        state.base, state.base, csrf,
+    );
+    response(state, Html(body.replacen("</head>", &inject, 1)), is_new.then_some(&session))
+}
+
+async fn csrf_token(State(state): State<Preview>, headers: HeaderMap) -> HttpResult<Response> {
+    let (session, csrf, is_new) = session_or_new(&state, &headers)?;
+    response(&state, Json(success(csrf)), is_new.then_some(&session))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Credentials {
+    username: String,
+    password: String,
+    #[serde(default)]
+    two_factor_code: String,
+}
+
+async fn login(
+    State(state): State<Preview>,
+    headers: HeaderMap,
+    Json(credentials): Json<Credentials>,
+) -> HttpResult<Response> {
+    let previous = check_csrf(&state, &headers)?;
+    {
+        let mut last = state.last_login.lock().map_err(internal)?;
+        if last.is_some_and(|last| last.elapsed() < Duration::from_secs(1)) {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        *last = Some(Instant::now());
+    }
+    let path = state.database.clone();
+    let auth = tokio::task::spawn_blocking(move || authenticate(&path, &credentials))
+        .await.map_err(internal)??;
+    let Some(owner) = auth else {
+        return response(&state, Json(json!({
+            "success": false, "msg": "Invalid username, password, or two-factor code", "obj": null
+        })), None);
+    };
+    let mut sessions = state.sessions.lock().map_err(internal)?;
+    if sessions.remove(&previous).is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let session = random_token()?;
+    sessions.insert(session.clone(), Session {
+        csrf: random_token()?, owner: Some(owner), expires: Instant::now() + SESSION_TTL,
+    });
+    response(&state, Json(success(Value::Null)), Some(&session))
+}
+
+async fn logout(State(state): State<Preview>, headers: HeaderMap) -> HttpResult<Response> {
+    let session = check_csrf(&state, &headers)?;
+    state.sessions.lock().map_err(internal)?.remove(&session);
+    let mut response = response(&state, Json(success(Value::Null)), None)?;
+    response.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&format!(
+        "{COOKIE}=; Path={}; Max-Age=0; HttpOnly; SameSite=Strict", state.base,
+    )).map_err(internal)?);
+    Ok(response)
+}
+
+async fn two_factor_enabled(State(state): State<Preview>, headers: HeaderMap) -> HttpResult<Response> {
+    check_csrf(&state, &headers)?;
+    let path = state.database.clone();
+    let enabled = tokio::task::spawn_blocking(move || {
+        enabled(&open_database(&path)?, "twoFactorEnable")
+    }).await.map_err(internal)?.map_err(internal)?;
+    response(&state, Json(success(enabled)), None)
+}
+
+async fn unimplemented_api(State(state): State<Preview>, headers: HeaderMap) -> HttpResult<StatusCode> {
+    if !logged_in(&state, &headers).await? {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(StatusCode::NOT_IMPLEMENTED)
+}
+
+fn open_database(path: &Path) -> rusqlite::Result<Connection> {
+    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+}
+
+fn setting(db: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    db.query_row("SELECT value FROM settings WHERE key = ?1 ORDER BY id LIMIT 1", [key],
+        |r| r.get(0)).optional()
+}
+
+fn enabled(db: &Connection, key: &str) -> rusqlite::Result<bool> {
+    let value = setting(db, key)?;
+    match value.as_deref() {
+        None | Some("0" | "f" | "F" | "false" | "False" | "FALSE") => Ok(false),
+        Some("1" | "t" | "T" | "true" | "True" | "TRUE") => Ok(true),
+        Some(_) => Err(rusqlite::Error::InvalidQuery),
+    }
+}
+
+fn authenticate(path: &Path, input: &Credentials) -> HttpResult<Option<(i64, i64)>> {
+    if input.username.is_empty() || input.username.len() > 256 || input.password.is_empty()
+        || input.password.len() > 72 || input.password.contains('\0')
+    {
+        return Ok(None);
+    }
+    let mut db = open_database(path).map_err(internal)?;
+    let db = db.transaction().map_err(internal)?;
+    let account: Option<(i64, i64, String)> = db.query_row(
+        "SELECT id, login_epoch, password FROM users WHERE username = ?1 ORDER BY id LIMIT 1",
+        [&input.username], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).optional().map_err(internal)?;
+    let hash = account.as_ref().map(|(_, _, hash)| hash.as_str()).unwrap_or(
+        "$2a$10$7EqJtq98hPqEX7fNZaFWoOloIQk3HvmgHc8r.Z6oRjkZMKt4e4PCy",
+    );
+    if !bcrypt::verify(&input.password, hash).unwrap_or(false) {
+        return Ok(None);
+    }
+    if enabled(&db, "twoFactorEnable").map_err(internal)? {
+        let secret = setting(&db, "twoFactorToken").map_err(internal)?.unwrap_or_default();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(internal)?.as_secs();
+        if !verify_totp(&secret, &input.two_factor_code, now) {
+            return Ok(None);
+        }
+    }
+    Ok(account.map(|(id, epoch, _)| (id, epoch)))
+}
+
+fn verify_totp(secret: &str, code: &str, timestamp: u64) -> bool {
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let secret = secret.split_whitespace().collect::<String>().to_ascii_uppercase();
+    let Ok(key) = data_encoding::BASE32_NOPAD.decode(secret.trim_end_matches('=').as_bytes()) else {
+        return false;
+    };
+    if key.is_empty() {
+        return false;
+    }
+    let step = timestamp / 30;
+    (step.saturating_sub(1)..=step + 1).any(|counter| {
+        let mut mac = Hmac::<Sha1>::new_from_slice(&key).expect("HMAC accepts any key length");
+        mac.update(&counter.to_be_bytes());
+        let hash = mac.finalize().into_bytes();
+        let offset = usize::from(hash[19] & 15);
+        let value = u32::from_be_bytes([hash[offset], hash[offset+1], hash[offset+2], hash[offset+3]]);
+        let expected = format!("{:06}", (value & 0x7fff_ffff) % 1_000_000);
+        bool::from(code.as_bytes().ct_eq(expected.as_bytes()))
+    })
+}
+
+fn random_token() -> HttpResult<String> {
+    let mut value = [0; 32];
+    getrandom::fill(&mut value).map_err(internal)?;
+    let mut token = String::with_capacity(64);
+    for byte in value {
+        write!(&mut token, "{byte:02x}").map_err(internal)?;
+    }
+    Ok(token)
+}
+
+fn cookie(headers: &HeaderMap) -> Option<&str> {
+    let parts = headers.get(header::COOKIE)?.to_str().ok()?.split(';');
+    for part in parts {
+        if let Some((name, value)) = part.trim().split_once('=') {
+            if name == COOKIE {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+fn session_or_new(state: &Preview, headers: &HeaderMap) -> HttpResult<(String, String, bool)> {
+    let mut sessions = state.sessions.lock().map_err(internal)?;
+    sessions.retain(|_, entry| entry.expires > Instant::now());
+    if let Some(id) = cookie(headers) {
+        if let Some(session) = sessions.get(id) {
+            return Ok((id.into(), session.csrf.clone(), false));
+        }
+    }
+    if sessions.len() >= MAX_SESSIONS {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    let id = random_token()?;
+    let csrf = random_token()?;
+    sessions.insert(id.clone(), Session { csrf: csrf.clone(), owner: None, expires: Instant::now() + SESSION_TTL });
+    Ok((id, csrf, true))
+}
+
+fn check_csrf(state: &Preview, headers: &HeaderMap) -> HttpResult<String> {
+    let id = cookie(headers).ok_or(StatusCode::FORBIDDEN)?;
+    let supplied = headers.get("x-csrf-token").ok_or(StatusCode::FORBIDDEN)?;
+    let sessions = state.sessions.lock().map_err(internal)?;
+    let session = sessions.get(id).filter(|s| s.expires > Instant::now()).ok_or(StatusCode::FORBIDDEN)?;
+    if !bool::from(session.csrf.as_bytes().ct_eq(supplied.as_bytes())) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(id.into())
+}
+
+async fn logged_in(state: &Preview, headers: &HeaderMap) -> HttpResult<bool> {
+    let owner = {
+        let sessions = state.sessions.lock().map_err(internal)?;
+        cookie(headers).and_then(|id| sessions.get(id))
+            .filter(|s| s.expires > Instant::now()).and_then(|s| s.owner)
+    };
+    let Some((id, epoch)) = owner else {
+        return Ok(false);
+    };
+    let path = state.database.clone();
+    tokio::task::spawn_blocking(move || {
+        open_database(&path).map_err(internal)?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND login_epoch = ?2)",
+            (id, epoch), |row| row.get::<_, bool>(0),
+        ).map_err(internal)
+    }).await.map_err(internal)?
+}
+
+fn success(value: impl serde::Serialize) -> Value {
+    json!({"success": true, "msg": "", "obj": value})
+}
+
+fn response(state: &Preview, body: impl IntoResponse, cookie: Option<&str>) -> HttpResult<Response> {
+    let mut response = body.into_response();
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Some(token) = cookie {
+        response.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&format!(
+            "{COOKIE}={token}; Path={}; HttpOnly; SameSite=Strict", state.base,
+        )).map_err(internal)?);
+    }
+    Ok(response)
+}
+
+fn internal(_: impl std::fmt::Display) -> StatusCode {
+    StatusCode::INTERNAL_SERVER_ERROR
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{body::{to_bytes, Body}, http::Request};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    #[test]
+    fn totp_uses_existing_base32_normalization_and_clock_skew() {
+        let key = "gezd gnbv gy3t qojq gezd gnbv gy3t qojq";
+        assert!(verify_totp(key, "287082", 59));
+        assert!(verify_totp(key, "287082", 89));
+        assert!(!verify_totp(key, "287082", 119));
+        assert!(!verify_totp("invalid!", "287082", 59));
+    }
+
+    #[tokio::test]
+    async fn preview_loads_existing_base_path_and_login_epoch() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("x-ui.db");
+        let db = Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE settings (id INTEGER, key TEXT, value TEXT);
+             CREATE TABLE users (id INTEGER, username TEXT, login_epoch INTEGER, password TEXT);
+             INSERT INTO settings VALUES (1, 'webBasePath', '/saved/base/');",
+        ).unwrap();
+        db.execute("INSERT INTO users VALUES (1, 'owner', 4, ?1)",
+            [bcrypt::hash("original password", 4).unwrap()]).unwrap();
+        for page in ["index.html", "login.html"] {
+            std::fs::write(temp.path().join(page),
+                format!("<html><head><script src=\"/assets/main.js\"></script></head><body>{page}</body></html>")).unwrap();
+        }
+        let app = router(&db_path, temp.path()).unwrap();
+
+        let page = app.clone().oneshot(Request::builder().uri("/saved/base/").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(page.status(), 200);
+        let initial_cookie = page.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_owned();
+        let page = to_bytes(page.into_body(), 4096).await.unwrap();
+        let page = std::str::from_utf8(&page).unwrap();
+        assert!(page.contains("/saved/base/assets/main.js"));
+        let token = page.split("name=\"csrf-token\" content=\"").nth(1).unwrap().split('"').next().unwrap();
+        let credentials = json!({"username": "owner", "password": "original password"});
+        let submit = |csrf: Option<&str>| {
+            let mut request = Request::builder().method("POST").uri("/saved/base/login")
+                .header(header::COOKIE, &initial_cookie).header(header::CONTENT_TYPE, "application/json");
+            if let Some(csrf) = csrf { request = request.header("x-csrf-token", csrf); }
+            request.body(Body::from(credentials.to_string())).unwrap()
+        };
+        assert_eq!(app.clone().oneshot(submit(None)).await.unwrap().status(), 403);
+        let logged_in = app.clone().oneshot(submit(Some(token))).await.unwrap();
+        assert_eq!(logged_in.status(), 200);
+        let owner_cookie = logged_in.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_owned();
+        assert_ne!(initial_cookie, owner_cookie);
+        let request = |path| Request::builder().uri(path).header(header::COOKIE, &owner_cookie).body(Body::empty()).unwrap();
+        assert_eq!(app.clone().oneshot(request("/saved/base/panel/")).await.unwrap().status(), 200);
+        assert_eq!(app.clone().oneshot(request("/saved/base/panel/api/server/status")).await.unwrap().status(), 501);
+        db.execute("UPDATE users SET login_epoch = login_epoch + 1", []).unwrap();
+        assert_eq!(app.oneshot(request("/saved/base/panel/api/server/status")).await.unwrap().status(), 401);
+    }
+}
