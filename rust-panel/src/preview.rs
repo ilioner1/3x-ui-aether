@@ -57,24 +57,7 @@ impl MigrationPreview {
     pub fn from_database(source: &Path, dist: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         let snapshot = tempfile::tempdir()?;
         let path = snapshot.path().join("x-ui.db");
-        let source = open_database(source)?;
-        let mut copy = Connection::open(&path)?;
-        {
-            let backup = rusqlite::backup::Backup::new(&source, &mut copy)?;
-            let started = Instant::now();
-            loop {
-                match backup.step(128)? {
-                    rusqlite::backup::StepResult::Done => break,
-                    rusqlite::backup::StepResult::More => {},
-                    _ => std::thread::sleep(Duration::from_millis(20)),
-                }
-                if started.elapsed() > Duration::from_secs(30) {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "SQLite snapshot timed out").into());
-                }
-            }
-        }
-        restricted_owner::migrate(&mut copy)?;
-        drop(copy);
+        crate::migration::stage_preview_sqlite(source, &path)?;
         let app = build_router(&path, dist, true)?;
         Ok(Self { app, snapshot })
     }

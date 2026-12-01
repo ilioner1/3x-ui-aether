@@ -16,3 +16,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --all-targets
+      - run: cargo build --release
+      - run: |
+          tar -czf xui-rust-panel-preview-linux-x86_64.tar.gz -C target/release xui-rust-panel -C ../.. README.md
+          sha256sum xui-rust-panel-preview-linux-x86_64.tar.gz > xui-rust-panel-preview-linux-x86_64.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xui-rust-panel-preview-linux-x86_64
+          path: rust-panel/xui-rust-panel-preview-linux-x86_64.tar.gz*
+          if-no-files-found: error

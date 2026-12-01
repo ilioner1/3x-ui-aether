@@ -1,6 +1,6 @@
 use std::{env, fs, path::Path, process::ExitCode};
 
-use xui_rust_panel::{preflight::{compare_sqlite, inspect_sqlite}, preview, xray};
+use xui_rust_panel::{migration, preflight::{compare_sqlite, inspect_sqlite}, preview, xray};
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
@@ -9,6 +9,10 @@ fn main() -> ExitCode {
             inspect_sqlite(Path::new(database)).map(|inventory| println!("{inventory:#?}"))
         }
         [command, binary, config] if command == "check-xray" => check_xray(binary.as_ref(), config.as_ref()),
+        [command, source, destination] if command == "stage-sqlite" => {
+            migration::stage_sqlite(Path::new(source), Path::new(destination))
+                .map(|()| println!("Verified SQLite upgrade candidate saved."))
+        }
         [command, before, after] if command == "compare-sqlite" => compare_databases(before.as_ref(), after.as_ref()),
         [command, database, dist] if command == "serve-preview" => {
             serve_preview(preview::router(database.as_ref(), dist.as_ref()))
@@ -19,6 +23,7 @@ fn main() -> ExitCode {
         _ => {
             eprintln!("Usage: xui-rust-panel inspect-sqlite <database-copy>");
             eprintln!("       xui-rust-panel check-xray <xray-binary> <config-copy>");
+            eprintln!("       xui-rust-panel stage-sqlite <source-database> <new-candidate>");
             eprintln!("       xui-rust-panel compare-sqlite <before-copy> <after-copy>");
             eprintln!("       xui-rust-panel serve-preview <database-copy> <built-ui>");
             eprintln!("       xui-rust-panel serve-migration-preview <database> <built-ui>");
