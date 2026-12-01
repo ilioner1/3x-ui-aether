@@ -134,6 +134,11 @@ def seed_data(database, template_path, sub_port):
                 "INSERT INTO client_inbounds (client_id, inbound_id, flow_override) VALUES (?, ?, '')",
                 (client.lastrowid, inbound.lastrowid),
             )
+        connection.execute(
+            """INSERT INTO client_traffics (inbound_id,email,enable,up,down,total,reset_count,last_online)
+               VALUES (?, ?, 1, 21, 33, 1024, 2, 1700000000000)""",
+            (inbound.lastrowid, CLIENT),
+        )
         sub_settings = {"subEnable": "true", "subPath": SUB_PATH, "subPort": str(sub_port),
                         "subListen": "127.0.0.1", "subEncrypt": "true"}
         for key, value in sub_settings.items():
@@ -155,6 +160,16 @@ def verify_candidate(browser, base, outbound, routing):
     config = json.loads(request(browser, base + "panel/api/xray/", {}, token))["xraySetting"]
     assert outbound in config["outbounds"]
     assert routing in config["routing"]["rules"]
+
+
+def exported_client(browser, base):
+    exports = request(browser, base + "panel/api/clients/export")
+    row = next(item for item in exports if item["client"]["email"] == CLIENT)
+    assert row["client"]["id"] == UUID
+    assert row["client"]["subId"] == SUBSCRIPTION
+    assert len(row["inboundIds"]) == 2
+    assert row["traffic"] == {"up": 21, "down": 33, "resetCount": 2, "lastOnline": 1700000000000}
+    return row
 
 
 def subscription_at(origin):
@@ -204,11 +219,15 @@ def test_upgrade(rust, legacy, frontend, template):
         with process([rust, "serve-preview", candidate, frontend], log) as child:
             browser, base = sign_in(rust_origin(child, log), child)
             verify_candidate(browser, base, outbound, routing)
+            rust_export = exported_client(browser, base)
         run(rust, "compare-sqlite", source, candidate)
 
         with process([legacy], root / "legacy-after.log", env=environment, cwd=root) as child:
-            sign_in(legacy_origin, child)
+            browser, base = sign_in(legacy_origin, child)
+            legacy_export = exported_client(browser, base)
             legacy_body = subscription_at(f"http://127.0.0.1:{sub_port}")
+
+        assert rust_export == legacy_export, (rust_export, legacy_export)
 
         with process([rust, "serve-subscriptions-preview", candidate, PUBLIC_HOST], log) as child:
             rust_body = subscription_at(rust_origin(child, log))

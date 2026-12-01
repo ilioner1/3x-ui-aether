@@ -110,6 +110,7 @@ fn build_router(
         .route(&route("panel/api"), any(unimplemented_api))
         .route(&route("panel/api/{*path}"), any(unimplemented_api))
         .route(&route("panel/api/clients/list"), get(list_clients))
+        .route(&route("panel/api/clients/export"), get(export_clients))
         .route(&route("panel/api/clients/get"), get(client_by_email_query))
         .route(&route("panel/api/clients/get/{email}"), get(client_by_email))
         .route(&route("panel/api/clients/get/subId/{id}"), get(client_by_subscription))
@@ -360,6 +361,16 @@ async fn list_clients(State(state): State<Preview>, headers: HeaderMap) -> HttpR
         crate::clients::list(&mut db, now_ms).map_err(internal)
     }).await.map_err(internal)??;
     response(&state, Json(success(clients)), None)
+}
+
+async fn export_clients(State(state): State<Preview>, headers: HeaderMap) -> HttpResult<Response> {
+    require_owner(&state, &headers, false).await?;
+    let path = state.database.clone();
+    let exported = tokio::task::spawn_blocking(move || {
+        let mut db = open_database(&path).map_err(internal)?;
+        crate::clients::export(&mut db).map_err(internal)
+    }).await.map_err(internal)??;
+    response(&state, Json(success(exported)), None)
 }
 
 async fn create_client(

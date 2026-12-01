@@ -28,6 +28,94 @@ const TRAFFIC_INT: &[(&str, &str)] = &[
     ("last_online", "lastOnline"), ("last_sub_fetch", "lastSubFetch"),
 ];
 
+pub(crate) fn export(db: &mut Connection) -> rusqlite::Result<Vec<Value>> {
+    let tx = db.transaction()?;
+    let records = {
+        let mut query = tx.prepare("SELECT * FROM clients ORDER BY id")?;
+        let rows = query.query_map([], client)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut attachments = BTreeMap::<i64, Vec<i64>>::new();
+    let mut flows = BTreeMap::<i64, String>::new();
+    {
+        let mut query = tx.prepare(
+            "SELECT client_id,inbound_id,COALESCE(flow_override,'')
+             FROM client_inbounds ORDER BY client_id,inbound_id",
+        )?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            let client_id = row.get(0)?;
+            attachments.entry(client_id).or_default().push(row.get(1)?);
+            let flow: String = row.get(2)?;
+            if !flow.is_empty() {
+                flows.entry(client_id).or_insert(flow);
+            }
+        }
+    }
+    let mut traffic = BTreeMap::new();
+    {
+        let mut query = tx.prepare(
+            "SELECT email,COALESCE(up,0),COALESCE(down,0),COALESCE(reset_count,0),
+                    COALESCE(last_online,0),COALESCE(last_sub_fetch,0)
+             FROM client_traffics WHERE email<>''",
+        )?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            let mut item = Map::new();
+            for (index, key) in ["up", "down", "resetCount", "lastOnline", "lastSubFetch"].into_iter().enumerate() {
+                let value: i64 = row.get(index + 1)?;
+                if index < 3 || value != 0 {
+                    item.insert(key.to_owned(), value.into());
+                }
+            }
+            traffic.insert(row.get::<_, String>(0)?, item);
+        }
+    }
+
+    let result = records.into_iter().map(|(id, email, mut record)| {
+        record.remove("id");
+        if let Some(uuid) = record.remove("uuid") {
+            record.insert("id".into(), uuid);
+        }
+        if let Some(flow) = flows.remove(&id) {
+            record.insert("flow".into(), flow.into());
+        }
+        for (api, portable) in [("createdAt", "created_at"), ("updatedAt", "updated_at")] {
+            if let Some(value) = record.remove(api).filter(|value| value.as_i64() != Some(0)) {
+                record.insert(portable.into(), value);
+            }
+        }
+        let addresses = record.remove("allowedIPs").and_then(|value| value.as_str().map(|value| {
+            value.split(',').map(str::trim).filter(|address| !address.is_empty())
+                .map(str::to_owned).collect::<Vec<_>>()
+        })).unwrap_or_default();
+        if !addresses.is_empty() {
+            record.insert("allowedIPs".into(), json!(addresses));
+        }
+        for key in ["id", "password", "auth", "flow", "privateKey", "publicKey",
+                    "preSharedKey", "forwardedPorts", "secret", "adTag", "group", "trafficReset"] {
+            if record.get(key).and_then(Value::as_str) == Some("") {
+                record.remove(key);
+            }
+        }
+        for key in ["keepAlive", "trafficResetDay"] {
+            if record.get(key).and_then(Value::as_i64) == Some(0) {
+                record.remove(key);
+            }
+        }
+        if !record.get("reverse").is_some_and(Value::is_object) {
+            record.remove("reverse");
+        }
+        let mut item = json!({"client": record, "inboundIds": attachments.remove(&id)});
+        if let Some(counters) = traffic.remove(&email) {
+            item["traffic"] = Value::Object(counters);
+        }
+        item
+    }).collect();
+    tx.commit()?;
+    Ok(result)
+}
+
 pub(crate) fn list(db: &mut Connection, now_ms: i64) -> rusqlite::Result<Vec<Value>> {
     let tx = db.transaction()?;
     let clients = {
