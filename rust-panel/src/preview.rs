@@ -8,7 +8,7 @@ use std::{
 };
 
 use axum::{
-    extract::{DefaultBodyLimit, Path as RoutePath, State},
+    extract::{DefaultBodyLimit, Path as RoutePath, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{any, get, post},
@@ -100,6 +100,10 @@ fn build_router(database: &Path, dist: &Path, writable_snapshot: bool) -> Result
         .route(&route("panel/api"), any(unimplemented_api))
         .route(&route("panel/api/{*path}"), any(unimplemented_api))
         .route(&route("panel/api/clients/list"), get(list_clients))
+        .route(&route("panel/api/clients/get"), get(client_by_email_query))
+        .route(&route("panel/api/clients/get/{email}"), get(client_by_email))
+        .route(&route("panel/api/clients/get/subId/{id}"), get(client_by_subscription))
+        .route(&route("panel/api/clients/get/tgId/{id}"), get(client_by_telegram))
         .route(&route("panel/api/xray/"), post(read_xray_settings))
         .route(&route("panel/api/xray/getDefaultJsonConfig"), get(read_default_xray_settings))
         .route(&route("panel/api/xray/getOutboundsTraffic"), get(read_outbound_traffic))
@@ -263,12 +267,64 @@ async fn list_clients(State(state): State<Preview>, headers: HeaderMap) -> HttpR
     }
     let path = state.database.clone();
     let clients = tokio::task::spawn_blocking(move || {
-        let now_ms = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).map_err(internal)?.as_millis())
-            .map_err(internal)?;
+        let now_ms = unix_time_millis()?;
         let mut db = open_database(&path).map_err(internal)?;
         crate::clients::list(&mut db, now_ms).map_err(internal)
     }).await.map_err(internal)??;
     response(&state, Json(success(clients)), None)
+}
+
+fn unix_time_millis() -> HttpResult<i64> {
+    i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).map_err(internal)?.as_millis())
+        .map_err(internal)
+}
+
+#[derive(Deserialize)]
+struct ClientEmailQuery {
+    #[serde(default)]
+    email: String,
+}
+
+async fn client_by_email_query(
+    State(state): State<Preview>, headers: HeaderMap, Query(query): Query<ClientEmailQuery>,
+) -> HttpResult<Response> {
+    client_detail(state, headers, crate::clients::Lookup::Email(query.email)).await
+}
+
+async fn client_by_email(
+    State(state): State<Preview>, headers: HeaderMap, RoutePath(email): RoutePath<String>,
+) -> HttpResult<Response> {
+    client_detail(state, headers, crate::clients::Lookup::Email(email)).await
+}
+
+async fn client_by_subscription(
+    State(state): State<Preview>, headers: HeaderMap, RoutePath(id): RoutePath<String>,
+) -> HttpResult<Response> {
+    client_detail(state, headers, crate::clients::Lookup::Subscription(id)).await
+}
+
+async fn client_by_telegram(
+    State(state): State<Preview>, headers: HeaderMap, RoutePath(id): RoutePath<i64>,
+) -> HttpResult<Response> {
+    client_detail(state, headers, crate::clients::Lookup::Telegram(id)).await
+}
+
+async fn client_detail(
+    state: Preview, headers: HeaderMap, lookup: crate::clients::Lookup,
+) -> HttpResult<Response> {
+    if !logged_in(&state, &headers).await? {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let path = state.database.clone();
+    let client = tokio::task::spawn_blocking(move || {
+        let mut db = open_database(&path).map_err(internal)?;
+        crate::clients::details(&mut db, lookup, unix_time_millis()?).map_err(internal)
+    }).await.map_err(internal)??;
+    let payload = match client {
+        Some(client) => success(client),
+        None => json!({"success": false, "msg": "Client not found", "obj": null}),
+    };
+    response(&state, Json(payload), None)
 }
 
 async fn unimplemented_api(State(state): State<Preview>, headers: HeaderMap) -> HttpResult<StatusCode> {

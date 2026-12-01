@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use rusqlite::{Connection, Row};
+use rusqlite::{Connection, OptionalExtension, Row};
 use serde_json::{json, Map, Value};
 
 // The legacy JSON model intentionally excludes SQLite's internal sync metadata.
@@ -89,19 +89,15 @@ pub(crate) fn list(db: &mut Connection, now_ms: i64) -> rusqlite::Result<Vec<Val
 }
 
 fn global_usage(db: &Connection, now_ms: i64) -> rusqlite::Result<BTreeMap<String, (i64, i64)>> {
-    let exists: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'client_global_traffics')",
-        [], |row| row.get(0),
-    )?;
     let mut usage: BTreeMap<String, (i64, i64)> = BTreeMap::new();
-    if !exists {
+    if !has_global_usage(db)? {
         return Ok(usage);
     }
     let mut query = db.prepare(
         "SELECT g.email, COALESCE(g.up, 0), COALESCE(g.down, 0) FROM client_global_traffics AS g
          INNER JOIN clients AS c ON c.email = g.email WHERE g.updated_at >= ?1",
     )?;
-    let mut rows = query.query([now_ms.saturating_sub(24 * 60 * 60 * 1000)])?;
+    let mut rows = query.query([global_usage_cutoff(now_ms)])?;
     while let Some(row) = rows.next()? {
         let email: String = row.get(0)?;
         let up: i64 = row.get(1)?;
@@ -111,6 +107,131 @@ fn global_usage(db: &Connection, now_ms: i64) -> rusqlite::Result<BTreeMap<Strin
             .or_insert((up, down));
     }
     Ok(usage)
+}
+
+fn has_global_usage(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'client_global_traffics')",
+        [], |row| row.get(0),
+    )
+}
+
+fn global_usage_cutoff(now_ms: i64) -> i64 {
+    now_ms.saturating_sub(24 * 60 * 60 * 1000)
+}
+
+pub(crate) enum Lookup {
+    Email(String),
+    Subscription(String),
+    Telegram(i64),
+}
+
+pub(crate) fn details(
+    db: &mut Connection, lookup: Lookup, now_ms: i64,
+) -> Result<Option<Value>, Box<dyn std::error::Error>> {
+    let tx = db.transaction()?;
+    let (column, value, single) = match lookup {
+        Lookup::Email(email) => ("email", rusqlite::types::Value::Text(email), true),
+        Lookup::Subscription(id) => ("sub_id", rusqlite::types::Value::Text(id), false),
+        Lookup::Telegram(id) => ("tg_id", rusqlite::types::Value::Integer(id), false),
+    };
+    let records = {
+        let mut query = tx.prepare(&format!("SELECT * FROM clients WHERE {column} = ?1 ORDER BY id"))?;
+        let rows = query.query_map([value], client)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut result = Vec::with_capacity(records.len());
+    for (id, email, mut record) in records {
+        let mut attached = tx.prepare(
+            "SELECT ci.inbound_id, ci.flow_override, i.protocol, i.settings
+             FROM client_inbounds AS ci LEFT JOIN inbounds AS i ON i.id = ci.inbound_id
+             WHERE ci.client_id = ?1 ORDER BY ci.inbound_id",
+        )?;
+        let mut rows = attached.query([id])?;
+        let mut inbound_ids = Vec::<i64>::new();
+        let mut tunnel_addresses = BTreeMap::new();
+        let mut flow = String::new();
+        while let Some(row) = rows.next()? {
+            let inbound_id: i64 = row.get(0)?;
+            inbound_ids.push(inbound_id);
+            if flow.is_empty() {
+                flow = row.get::<_, Option<String>>(1)?.unwrap_or_default();
+            }
+            if matches!(row.get::<_, Option<String>>(2)?.as_deref(), Some("wireguard" | "amneziawg")) {
+                let raw: String = row.get::<_, Option<String>>(3)?.unwrap_or_default();
+                if let Some(addresses) = tunnel_addresses_for_client(&raw, &email)? {
+                    tunnel_addresses.insert(inbound_id, addresses);
+                }
+            }
+        }
+        record.insert("flow".into(), flow.into());
+
+        let used = tx.query_row(
+            "SELECT COALESCE(up, 0), COALESCE(down, 0) FROM client_traffics
+             WHERE email = ?1 ORDER BY id LIMIT 1",
+            [&email],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        ).optional()?;
+        let global = usage_for_email(&tx, &email, now_ms)?;
+        let used = used.map(|(up, down)| up.max(global.0).saturating_add(down.max(global.1))).unwrap_or(0);
+        result.push(json!({
+            "client": record, "inboundIds": (!inbound_ids.is_empty()).then_some(inbound_ids),
+            "externalLinks": external_links(&tx, id)?, "usedTraffic": used,
+            "tunnelAllowedIPs": tunnel_addresses,
+        }));
+    }
+    tx.commit()?;
+    if single || result.is_empty() {
+        Ok(result.into_iter().next())
+    } else {
+        Ok(Some(Value::Array(result)))
+    }
+}
+
+fn tunnel_addresses_for_client(raw: &str, email: &str) -> serde_json::Result<Option<String>> {
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let settings: Value = serde_json::from_str(raw)?;
+    for item in settings["clients"].as_array().into_iter().flatten() {
+        if item["email"].as_str().is_some_and(|candidate| candidate.to_lowercase() == email.to_lowercase()) {
+            let addresses = item["allowedIPs"].as_array().into_iter().flatten().filter_map(Value::as_str)
+                .collect::<Vec<_>>().join(",");
+            return Ok(Some(addresses));
+        }
+    }
+    Ok(None)
+}
+
+fn external_links(db: &Connection, client_id: i64) -> rusqlite::Result<Option<Vec<Value>>> {
+    let mut query = db.prepare(
+        "SELECT id, client_id, COALESCE(kind, ''), COALESCE(value, ''), COALESCE(remark, ''),
+                enable, COALESCE(expiry_time, 0), COALESCE(name_prefix, ''), COALESCE(last_fetch_at, 0),
+                COALESCE(last_fetch_error, ''), COALESCE(sort_index, 0), COALESCE(created_at, 0)
+         FROM client_external_links WHERE client_id = ?1 ORDER BY sort_index, id",
+    )?;
+    let rows = query.query_map([client_id], |row| Ok(json!({
+        "id": row.get::<_, i64>(0)?, "clientId": row.get::<_, i64>(1)?,
+        "kind": row.get::<_, String>(2)?, "value": row.get::<_, String>(3)?,
+        "remark": row.get::<_, String>(4)?, "enable": row.get::<_, Option<bool>>(5)?,
+        "expiryTime": row.get::<_, i64>(6)?, "namePrefix": row.get::<_, String>(7)?,
+        "lastFetchAt": row.get::<_, i64>(8)?, "lastFetchError": row.get::<_, String>(9)?,
+        "sortIndex": row.get::<_, i64>(10)?, "createdAt": row.get::<_, i64>(11)?,
+    })))?;
+    let links = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok((!links.is_empty()).then_some(links))
+}
+
+fn usage_for_email(db: &Connection, email: &str, now_ms: i64) -> rusqlite::Result<(i64, i64)> {
+    if !has_global_usage(db)? {
+        return Ok((0, 0));
+    }
+    db.query_row(
+        "SELECT COALESCE(MAX(up), 0), COALESCE(MAX(down), 0)
+         FROM client_global_traffics WHERE email = ?1 AND updated_at >= ?2",
+        (email, global_usage_cutoff(now_ms)),
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
 }
 
 fn client(row: &Row<'_>) -> rusqlite::Result<(i64, String, Map<String, Value>)> {
@@ -169,7 +290,11 @@ mod tests {
         db.execute_batch(&format!(
             "CREATE TABLE clients ({}, {}, enable BOOLEAN, reverse TEXT,
                 client_host_rule_ids TEXT, wg_keep_alive INTEGER, wg_keep_alive_range TEXT);
-             CREATE TABLE client_inbounds (client_id INTEGER, inbound_id INTEGER);
+             CREATE TABLE client_inbounds (client_id INTEGER, inbound_id INTEGER, flow_override TEXT);
+             CREATE TABLE inbounds (id INTEGER, protocol TEXT, settings TEXT);
+             CREATE TABLE client_external_links (id INTEGER, client_id INTEGER, kind TEXT, value TEXT,
+                 remark TEXT, enable BOOLEAN, expiry_time INTEGER, name_prefix TEXT, last_fetch_at INTEGER,
+                 last_fetch_error TEXT, sort_index INTEGER, created_at INTEGER);
              CREATE TABLE client_traffics ({}, email TEXT, enable BOOLEAN);
              CREATE TABLE client_global_traffics (email TEXT, up INTEGER, down INTEGER, updated_at INTEGER);",
              columns(CLIENT_TEXT, "TEXT"), columns(CLIENT_INT, "INTEGER"), columns(TRAFFIC_INT, "INTEGER"),
@@ -179,7 +304,11 @@ mod tests {
             r#"INSERT INTO clients (id,email,sub_id,total_gb,enable,reverse,wg_keep_alive,wg_keep_alive_range,client_host_rule_ids)
                  VALUES (9,'first','shared-id',9007199254740993,1,'{"tag":"reverse"}',0,'20-30','[11]'),
                         (11,'second','shared-id',0,0,'legacy',25,'10-20','null');
-             INSERT INTO client_inbounds VALUES (9,12), (9,3);
+             INSERT INTO client_inbounds VALUES (9,12,''), (9,3,'xtls-rprx-vision');
+             INSERT INTO inbounds VALUES (12,'wireguard','{"clients":[{"email":"FIRST","allowedIPs":["10.0.0.5/32"]}]}');
+             INSERT INTO client_external_links (id,client_id,kind,value,enable,sort_index)
+                 VALUES (5,9,'subscription','https://example.test/keep',1,2),
+                        (6,9,'link','vless://existing',1,1);
              INSERT INTO client_traffics (id,email,up,down,enable) VALUES (10,'first',50,70,1);
              INSERT INTO client_global_traffics VALUES ('first',150,15,100000000), ('first',999,999,1);"#
         ).unwrap();
@@ -197,5 +326,17 @@ mod tests {
         assert_eq!(clients[0]["traffic"]["up"], 150);
         assert_eq!(clients[0]["traffic"]["down"], 70);
         assert!(clients[1].get("traffic").is_none());
+
+        let detail = details(&mut db, Lookup::Email("first".into()), 100000000).unwrap().unwrap();
+        assert_eq!(detail["inboundIds"], json!([3,12]));
+        assert_eq!(detail["client"]["flow"], "xtls-rprx-vision");
+        assert_eq!(detail["externalLinks"][0]["id"], 6);
+        assert_eq!(detail["externalLinks"][1]["value"], "https://example.test/keep");
+        assert_eq!(detail["usedTraffic"], 220);
+        assert_eq!(detail["tunnelAllowedIPs"]["12"], "10.0.0.5/32");
+        let matches = details(&mut db, Lookup::Subscription("shared-id".into()), 100000000).unwrap().unwrap();
+        assert_eq!(matches.as_array().unwrap().len(), 2);
+        assert_eq!(matches[1]["client"]["email"], "second");
+        assert!(details(&mut db, Lookup::Telegram(1), 100000000).unwrap().is_none());
     }
 }
