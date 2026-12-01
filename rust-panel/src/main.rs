@@ -16,6 +16,11 @@ fn main() -> ExitCode {
         [command, xray, aether, state, work, config] if command == "run-xray" => {
             run_xray(xray.as_ref(), aether.as_ref(), state.as_ref(), work.as_ref(), config.as_ref())
         }
+        #[cfg(unix)]
+        [command, xray, aether, state, work, database] if command == "run-xray-from-sqlite" => {
+            runtime_config::from_sqlite(Path::new(database)).and_then(|config|
+                supervise_xray(xray.as_ref(), aether.as_ref(), state.as_ref(), work.as_ref(), config))
+        }
         #[cfg(target_os = "linux")]
         [command, database, xray, config, destination] if command == "stage-upgrade" => {
             migration::stage_upgrade(
@@ -42,6 +47,8 @@ fn main() -> ExitCode {
             eprintln!("       xui-rust-panel check-xray-from-sqlite <database-copy> <xray-binary>");
             #[cfg(unix)]
             eprintln!("       xui-rust-panel run-xray <xray> <aether> <aether-state> <private-runtime-dir> <exported-config>");
+            #[cfg(unix)]
+            eprintln!("       xui-rust-panel run-xray-from-sqlite <xray> <aether> <aether-state> <private-runtime-dir> <database>");
             #[cfg(target_os = "linux")]
             eprintln!("       xui-rust-panel stage-upgrade <database> <xray> <exported-config> <new-directory>");
             eprintln!("       xui-rust-panel stage-sqlite <source-database> <new-candidate>");
@@ -102,14 +109,25 @@ fn run_xray(
     xray_binary: &Path, aether_binary: &Path, aether_state: &Path,
     runtime_dir: &Path, input: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use std::time::Duration;
-    use tokio::signal::unix::{signal, SignalKind};
-
     let input = input.canonicalize()?;
     if runtime_dir.canonicalize()?.join("config.json") == input {
         return Err("The input configuration must be outside the generated runtime config path".into());
     }
     let config = serde_json::from_reader(fs::File::open(input)?)?;
+    supervise_xray(xray_binary, aether_binary, aether_state, runtime_dir, config)
+}
+
+#[cfg(unix)]
+fn supervise_xray(
+    xray_binary: &Path,
+    aether_binary: &Path,
+    aether_state: &Path,
+    runtime_dir: &Path,
+    config: serde_json::Value,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::time::Duration;
+    use tokio::signal::unix::{signal, SignalKind};
+
     let xray_binary = xray_binary.to_path_buf();
     let aether_binary = aether_binary.to_path_buf();
     let aether_state = aether_state.to_path_buf();

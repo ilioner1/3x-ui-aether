@@ -126,7 +126,7 @@ with socket.socket() as listener:
                 UPDATE inbounds SET listen='127.0.0.1', protocol='mixed',
                     settings='{"auth":"noauth"}', enable=1 WHERE id=9;
             """)
-            db.execute("UPDATE inbounds SET port=? WHERE id=9", (available_port(),))
+            db.execute("UPDATE inbounds SET port=? WHERE id=9", (port,))
             template = json.loads(original)
             template["inbounds"] = []
             template["routing"]["rules"][0]["inboundTag"] = ["old-inbound"]
@@ -144,7 +144,7 @@ with socket.socket() as listener:
         subprocess.run([panel, "compare-sqlite", database, staged / "x-ui.db"], check=True, timeout=30)
         assert (staged / "xray-source.json").read_bytes() == original
         assert subprocess.run(stage, timeout=30).returncode != 0
-        args = [panel, "run-xray", xray, aether, path / "aether-state", work, staged / "xray-source.json"]
+        args = [panel, "run-xray-from-sqlite", xray, aether, path / "aether-state", work, staged / "x-ui.db"]
         with subprocess.Popen(args) as runtime:
             try:
                 with wait_ready(runtime, port) as sock:
@@ -162,7 +162,8 @@ with socket.socket() as listener:
                         assert incoming.read(5) == b"HELLO"
                 assert config.read_bytes() == original
                 prepared = json.loads((work / "config.json").read_text(encoding="utf-8"))
-                assert prepared["routing"] == json.loads(original)["routing"]
+                assert prepared["routing"]["rules"] == [template["routing"]["rules"][0]]
+                assert prepared["inbounds"][0]["tag"] == "old-inbound"
                 assert prepared["outbounds"][1]["tag"] == "masque-psiphon"
                 assert prepared["outbounds"][1]["protocol"] == "socks"
             finally:
