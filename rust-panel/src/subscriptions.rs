@@ -60,16 +60,15 @@ async fn raw_subscription(
     if id.trim().is_empty() || id.len() > 512 {
         return Err(StatusCode::NOT_FOUND);
     }
-    let body = tokio::task::spawn_blocking(move || {
+    let (body, mut headers) = tokio::task::spawn_blocking(move || {
         let mut db = open(&state.database).map_err(internal)?;
         render(&mut db, &id, &state.host)
     }).await.map_err(internal)??;
-    let mut headers = HeaderMap::new();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok((headers, body).into_response())
 }
 
-fn render(db: &mut Connection, id: &str, host: &str) -> Result<String> {
+fn render(db: &mut Connection, id: &str, host: &str) -> Result<(String, HeaderMap)> {
     let tx = db.transaction().map_err(internal)?;
     let enabled = |key: &str, default| setting(&tx, key).map_err(internal)
         .map(|value| value.map_or(default, |value| matches!(value.as_str(), "true" | "1")));
@@ -79,7 +78,8 @@ fn render(db: &mut Connection, id: &str, host: &str) -> Result<String> {
     // Advanced policies and alternate renderers must keep using the legacy service
     // until their Rust equivalents enforce the same limits and output.
     for key in ["subInfoNodeEnable", "subJsonAutoDetect", "subClashAutoDetect",
-                "subEnableRouting", "subHappAlwaysHwid", "subHappAutoDetect", "subIncyEnableRouting"] {
+                "subEnableRouting", "subHappAlwaysHwid", "subHappAutoDetect", "subIncyEnableRouting",
+                "subCalendarExpireInclusive"] {
         if enabled(key, false)? {
             return Err(StatusCode::NOT_IMPLEMENTED);
         }
@@ -184,11 +184,64 @@ fn render(db: &mut Connection, id: &str, host: &str) -> Result<String> {
     if output.is_empty() {
         return Err(StatusCode::NOT_FOUND);
     }
+    let headers = metadata(&tx, id, now)?;
     if enabled("subEncrypt", true)? {
-        Ok(BASE64.encode(output.as_bytes()))
-    } else {
-        Ok(output)
+        output = BASE64.encode(output.as_bytes());
     }
+    Ok((output, headers))
+}
+
+fn metadata(db: &Connection, id: &str, now: i64) -> Result<HeaderMap> {
+    let mut query = db.prepare(
+        "SELECT COALESCE(t.up,0), COALESCE(t.down,0),
+                COALESCE(NULLIF(t.total,0), c.total_gb,0),
+                COALESCE(NULLIF(t.expiry_time,0),c.expiry_time,0)
+         FROM clients c JOIN client_traffics t ON t.email=c.email
+         WHERE c.sub_id=?1 AND EXISTS (
+             SELECT 1 FROM client_inbounds ci JOIN inbounds i ON i.id=ci.inbound_id
+              WHERE ci.client_id=c.id AND i.enable=1 AND i.protocol IN
+                ('vless','vmess','trojan','shadowsocks','hysteria','wireguard','amneziawg','mtproto','tuic','masque')
+         )",
+    ).map_err(internal)?;
+    let mut rows = query.query([id]).map_err(internal)?;
+    let (mut up, mut down, mut total, mut expires) = (0_i64, 0_i64, 0_i64, 0_i64);
+    let mut first = true;
+    while let Some(row) = rows.next().map_err(internal)? {
+        up = up.saturating_add(row.get(0).map_err(internal)?);
+        down = down.saturating_add(row.get(1).map_err(internal)?);
+        let quota: i64 = row.get(2).map_err(internal)?;
+        let expiry: i64 = row.get(3).map_err(internal)?;
+        let expiry = if expiry < 0 { now.saturating_sub(expiry) } else { expiry };
+        if first {
+            total = quota;
+            expires = expiry;
+            first = false;
+        } else {
+            total = if total == 0 || quota == 0 { 0 } else { total.saturating_add(quota) };
+            if expires != expiry { expires = 0; }
+        }
+    }
+
+    let mut headers = HeaderMap::new();
+    let userinfo = format!("upload={up}; download={down}; total={total}; expire={}", expires / 1000);
+    headers.insert("subscription-userinfo", HeaderValue::from_str(&userinfo).map_err(internal)?);
+    let interval = setting(db, "subUpdates").map_err(internal)?.unwrap_or_else(|| "12".into());
+    headers.insert("profile-update-interval", HeaderValue::from_str(&interval).map_err(internal)?);
+    for (setting_key, header_name) in [("subTitle", "profile-title"), ("subAnnounce", "announce")] {
+        if let Some(value) = setting(db, setting_key).map_err(internal)?.filter(|value| !value.is_empty()) {
+            let encoded = format!("base64:{}", BASE64.encode(value.as_bytes()));
+            headers.insert(header_name, HeaderValue::from_str(&encoded).map_err(internal)?);
+        }
+    }
+    if let Some(value) = setting(db, "subSupportUrl").map_err(internal)?.filter(|value| !value.is_empty()) {
+        headers.insert("support-url", HeaderValue::from_str(&value).map_err(internal)?);
+    }
+    if setting(db, "subProfileMode").map_err(internal)?.as_deref() == Some("custom") {
+        if let Some(value) = setting(db, "subProfileUrl").map_err(internal)?.filter(|value| !value.is_empty()) {
+            headers.insert("profile-web-page-url", HeaderValue::from_str(&value).map_err(internal)?);
+        }
+    }
+    Ok(headers)
 }
 
 fn vmess_link(
@@ -380,9 +433,11 @@ mod tests {
              CREATE TABLE inbound_fallbacks (child_id INTEGER);
              CREATE TABLE client_external_links (client_id INTEGER);
              CREATE TABLE delegated_clients (client_id INTEGER, initial_email TEXT);
-             INSERT INTO settings VALUES (1,'subPath','/legacy/sub/'),(2,'subEncrypt','true');
+             INSERT INTO settings VALUES (1,'subPath','/legacy/sub/'),(2,'subEncrypt','true'),
+                 (3,'subTitle','Existing profile'),(4,'subUpdates','5');
              INSERT INTO clients VALUES (4,'test','old-id','existing-uuid','',0,1,0,0,'');
              INSERT INTO client_inbounds VALUES (4,7,'');
+             INSERT INTO client_traffics VALUES ('test',1,5,8,150,0);
              INSERT INTO inbounds VALUES (7,'vless',2083,'Office','{"network":"ws","security":"tls","wsSettings":{"path":"/fixed"}}',
                  '{}','',NULL,'custom','cdn.example.test',1,0,1,0);
         "#).unwrap();
@@ -391,6 +446,9 @@ mod tests {
             .body(axum::body::Body::empty()).unwrap();
         let response = app.clone().oneshot(request("/legacy/sub/old-id")).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["subscription-userinfo"], "upload=5; download=8; total=150; expire=0");
+        assert_eq!(response.headers()["profile-update-interval"], "5");
+        assert_eq!(response.headers()["profile-title"], "base64:RXhpc3RpbmcgcHJvZmlsZQ==");
         let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
         let decoded = String::from_utf8(BASE64.decode(&body).unwrap()).unwrap();
         assert_eq!(decoded, "vless://existing-uuid@cdn.example.test:2083?encryption=none&host=&path=%2Ffixed&security=tls&type=ws#Office\n");
