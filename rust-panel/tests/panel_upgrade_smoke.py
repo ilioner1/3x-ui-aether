@@ -1,4 +1,5 @@
 """Exercise the staged Rust panel with an SQLite database created by the released Go panel."""
+import base64
 import contextlib
 import http.cookiejar
 import json
@@ -18,6 +19,8 @@ BASE = "/preserved-panel/"
 USERNAME = "migration-owner"
 PASSWORD = "migration-only test password"
 CLIENT = "migration-smoke"
+SUB_PATH = "/preserved-sub/"
+PUBLIC_HOST = "edge.example.invalid"
 SUBSCRIPTION = "preserved-subscription"
 UUID = "c083484d-e092-4f41-8000-45bd773d5209"
 
@@ -98,17 +101,44 @@ def rust_origin(child, log):
     raise RuntimeError("Rust panel did not announce a listening address")
 
 
-def seed_data(database, template_path):
+def seed_data(database, template_path, sub_port):
     template = json.loads(template_path.read_text())
     outbound = {"tag": "existing-egress", "protocol": "blackhole", "settings": {}}
     routing = {"type": "field", "domain": ["full:upgrade.invalid"], "outboundTag": outbound["tag"]}
     template["outbounds"].append(outbound)
     template["routing"]["rules"].append(routing)
     with contextlib.closing(sqlite3.connect(database)) as connection, connection:
-        connection.execute(
+        client = connection.execute(
             "INSERT INTO clients (email, sub_id, uuid, enable, total_gb) VALUES (?, ?, ?, 1, ?)",
             (CLIENT, SUBSCRIPTION, UUID, 1024),
         )
+        streams = [
+            {"network": "ws", "security": "tls", "wsSettings": {"path": "/preserved-ws", "host": PUBLIC_HOST},
+             "tlsSettings": {"serverName": PUBLIC_HOST, "settings": {"fingerprint": "chrome"}}},
+            {"network": "tcp", "security": "none", "tcpSettings": {"header": {"type": "http",
+             "request": {"path": ["/preserved-http"], "headers": {"Host": ["request.example.invalid"]}},
+             "response": {"headers": {"Host": ["response.example.invalid"]}}}}},
+        ]
+        for index, stream in enumerate(streams, start=1):
+            settings = {"decryption": "none", "clients": [
+                {"id": UUID, "email": CLIENT, "subId": SUBSCRIPTION, "enable": True, "totalGB": 1024},
+            ]}
+            inbound = connection.execute(
+                """INSERT INTO inbounds (user_id, remark, enable, listen, port, protocol, settings,
+                    stream_settings, tag, sniffing, share_addr_strategy, share_addr)
+                   VALUES (1, ?, 1, '', ?, 'vless', ?, ?, ?, '{}', 'custom', ?)""",
+                (f"Migration {index}", free_port(), json.dumps(settings), json.dumps(stream),
+                 f"migration-{index}", PUBLIC_HOST),
+            )
+            connection.execute(
+                "INSERT INTO client_inbounds (client_id, inbound_id, flow_override) VALUES (?, ?, '')",
+                (client.lastrowid, inbound.lastrowid),
+            )
+        sub_settings = {"subEnable": "true", "subPath": SUB_PATH, "subPort": str(sub_port),
+                        "subListen": "127.0.0.1", "subEncrypt": "true"}
+        for key, value in sub_settings.items():
+            connection.execute("DELETE FROM settings WHERE key=?", (key,))
+            connection.execute("INSERT INTO settings (key, value) VALUES (?, ?)", (key, value))
         connection.execute(
             "INSERT INTO settings (key, value) VALUES ('xrayTemplateConfig', ?)",
             (json.dumps(template),),
@@ -127,6 +157,16 @@ def verify_candidate(browser, base, outbound, routing):
     assert routing in config["routing"]["rules"]
 
 
+def subscription_at(origin):
+    request = urllib.request.Request(origin + SUB_PATH + SUBSCRIPTION, headers={"Accept": "text/plain"})
+    with urllib.request.urlopen(request, timeout=5) as response:
+        body = base64.b64decode(response.read(), validate=True).decode()
+    links = body.splitlines()
+    assert len(links) == 2, f"Expected both inbounds in the subscription: {links}"
+    assert all(link.startswith(f"vless://{UUID}@{PUBLIC_HOST}:") for link in links), links
+    return body
+
+
 def test_upgrade(rust, legacy, frontend, template):
     with tempfile.TemporaryDirectory(prefix="xui-upgrade-") as directory:
         root = Path(directory)
@@ -134,6 +174,7 @@ def test_upgrade(rust, legacy, frontend, template):
         database_dir.mkdir()
         (root / "log").mkdir()
         port = free_port()
+        sub_port = free_port()
         environment = dict(
             os.environ,
             XUI_DB_TYPE="sqlite",
@@ -156,7 +197,7 @@ def test_upgrade(rust, legacy, frontend, template):
         with process([legacy], root / "legacy-before.log", env=environment, cwd=root) as child:
             sign_in(legacy_origin, child)
 
-        outbound, routing = seed_data(source, template)
+        outbound, routing = seed_data(source, template, sub_port)
         run(rust, "stage-sqlite", source, candidate)
         run(rust, "compare-sqlite", source, candidate)
         log = root / "rust.log"
@@ -167,6 +208,11 @@ def test_upgrade(rust, legacy, frontend, template):
 
         with process([legacy], root / "legacy-after.log", env=environment, cwd=root) as child:
             sign_in(legacy_origin, child)
+            legacy_body = subscription_at(f"http://127.0.0.1:{sub_port}")
+
+        with process([rust, "serve-subscriptions-preview", candidate, PUBLIC_HOST], log) as child:
+            rust_body = subscription_at(rust_origin(child, log))
+        assert rust_body == legacy_body, f"Subscription differs: {rust_body!r} != {legacy_body!r}"
         print("Released Go panel authenticated before and after staging. Rust retained the client, outbound and rule.")
 
 

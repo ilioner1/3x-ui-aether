@@ -390,6 +390,13 @@ fn text<'a>(value: &'a Value, path: &str) -> &'a str {
     value.pointer(path).and_then(Value::as_str).unwrap_or_default()
 }
 
+fn share_host(headers: &Value) -> &str {
+    headers.as_object().and_then(|headers| headers.iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("host"))).map(|(_, value)| value)
+        .and_then(|value| value.as_str().or_else(|| value.get(0).and_then(Value::as_str)))
+        .unwrap_or_default()
+}
+
 fn share_link(
     protocol: &str, credential: &str, host: &str, port: u16, label: &str,
     stream: &Value, settings: &Value, sub_id: &str, flow: &str,
@@ -413,8 +420,20 @@ fn share_link(
         params.insert("encryption", if encryption.is_empty() { "none" } else { encryption });
     }
     if transport == "tcp" {
-        if !matches!(text(stream, "/tcpSettings/header/type"), "" | "none") {
-            return Err(StatusCode::NOT_IMPLEMENTED);
+        let header = &stream["tcpSettings"]["header"];
+        match text(header, "/type") {
+            "" | "none" => {}
+            "http" => {
+                let request = &header["request"];
+                if let Some(paths) = request["path"].as_array().filter(|paths| !paths.is_empty()) {
+                    params.insert("path", paths[0].as_str().unwrap_or_default());
+                }
+                let response_host = share_host(&header["response"]["headers"]);
+                let host = if response_host.is_empty() { share_host(&request["headers"]) } else { response_host };
+                params.insert("host", host);
+                params.insert("headerType", "http");
+            }
+            _ => return Err(StatusCode::NOT_IMPLEMENTED),
         }
     } else if transport == "grpc" {
         params.insert("serviceName", text(stream, "/grpcSettings/serviceName"));
@@ -425,9 +444,7 @@ fn share_link(
     } else {
         let transport = &stream[if transport == "ws" { "wsSettings" } else { "httpupgradeSettings" }];
         let direct_host = text(transport, "/host");
-        let header_host = transport["headers"].as_object().and_then(|headers| headers.iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case("host"))).map(|(_, value)| value)
-            .and_then(|value| value.as_str().or_else(|| value.get(0).and_then(Value::as_str))).unwrap_or_default();
+        let header_host = share_host(&transport["headers"]);
         params.insert("host", if direct_host.is_empty() { header_host } else { direct_host });
         params.insert("path", text(transport, "/path"));
     }
