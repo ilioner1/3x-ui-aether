@@ -182,8 +182,16 @@ def exported_client(browser, base):
 
 def subscription_at(origin):
     request = urllib.request.Request(origin + SUB_PATH + SUBSCRIPTION, headers={"Accept": "text/plain"})
-    with urllib.request.urlopen(request, timeout=5) as response:
-        body = base64.b64decode(response.read(), validate=True).decode()
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            with urllib.request.urlopen(request, timeout=3) as response:
+                body = base64.b64decode(response.read(), validate=True).decode()
+            break
+        except urllib.error.URLError as error:
+            if not isinstance(error.reason, ConnectionRefusedError) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
     links = body.splitlines()
     assert len(links) == 2, f"Expected both inbounds in the subscription: {links}"
     assert all(link.startswith(f"vless://{UUID}@{PUBLIC_HOST}:") for link in links), links
