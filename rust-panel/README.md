@@ -36,3 +36,21 @@ To test an existing raw VLESS or Trojan subscription on the candidate database, 
 ```
 
 The subscription preview supports WebSocket, gRPC and HTTP Upgrade with standard TLS settings. Requests with unsupported subscription policies or transports return an HTTP error. The supervisor smoke test uses the previous panel release's Xray binary and a local SOCKS test sidecar.
+
+## Reversible HTTP panel trial on Linux x86_64
+
+Use this trial with the released systemd panel bound to `127.0.0.1` over HTTP. An existing TLS reverse proxy can continue to serve the original URL. Direct TLS and public Go listeners are outside the trial's scope.
+
+From the verified and extracted archive, give the script the active SQLite path, actual Go web port and an unused loopback port. Replace the sample ports with yours.
+
+```sh
+sudo ./rust-trial.sh start /etc/x-ui/x-ui.db 2053 12053
+```
+
+The trial restarts Go on the unused port and starts the read-only Rust panel on the original port with a private SQLite snapshot. Xray, Aether and subscriptions still run under Go. Moving Go briefly restarts its managed services. Log in again to test the Rust panel. The original port is restored after 15 minutes or immediately with:
+
+```sh
+sudo /run/xui-rust-trial/rollback.sh rollback
+```
+
+The trial files and systemd override live in `/run`. A reboot clears them, and the original Go unit follows its existing boot settings.

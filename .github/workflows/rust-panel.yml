@@ -39,12 +39,15 @@ jobs:
             "$RUNNER_TEMP/x-ui/x-ui" ../internal/web/dist ../internal/web/service/config.json
       - run: |
           mkdir -p package
-          cp target/release/xui-rust-panel README.md package/
+          cp target/release/xui-rust-panel README.md rust-trial.sh package/
           cp -a ../internal/web/dist package/frontend-dist
           test -s package/frontend-dist/index.html
           test -s package/frontend-dist/login.html
-          tar -czf xui-rust-panel-preview-linux-x86_64.tar.gz -C package xui-rust-panel README.md frontend-dist
+          chmod 755 package/rust-trial.sh
+          tar -czf xui-rust-panel-preview-linux-x86_64.tar.gz -C package xui-rust-panel README.md rust-trial.sh frontend-dist
           sha256sum xui-rust-panel-preview-linux-x86_64.tar.gz > xui-rust-panel-preview-linux-x86_64.tar.gz.sha256
+      - name: Switch the released panel to the Rust trial and roll back using systemd
+        run: sudo bash tests/trial_switch_smoke.sh "$RUNNER_TEMP/x-ui/x-ui" "$PWD/package"
       - uses: actions/upload-artifact@v4
         with:
           name: xui-rust-panel-preview-linux-x86_64

@@ -44,6 +44,11 @@ fn main() -> ExitCode {
         [command, database, dist] if command == "serve-preview" => {
             serve_preview(preview::router(database.as_ref(), dist.as_ref()))
         }
+        [command, database, dist, port] if command == "serve-preview-on-loopback" => {
+            port.to_string_lossy().parse::<std::num::NonZeroU16>()
+                .map_err(|error| error.into())
+                .and_then(|port| serve_on_loopback(preview::router(database.as_ref(), dist.as_ref()), port.get()))
+        }
         [command, database, dist] if command == "serve-migration-preview" => {
             serve_migration_preview(database.as_ref(), dist.as_ref(), None)
         }
@@ -66,6 +71,7 @@ fn main() -> ExitCode {
             eprintln!("       xui-rust-panel compare-sqlite <before-copy> <after-copy>");
             eprintln!("       xui-rust-panel serve-subscriptions-preview <database-copy> <share-host>");
             eprintln!("       xui-rust-panel serve-preview <database-copy> <built-ui>");
+            eprintln!("       xui-rust-panel serve-preview-on-loopback <database-copy> <built-ui> <port>");
             eprintln!("       xui-rust-panel serve-migration-preview <database> <built-ui> [xray-binary]");
             return ExitCode::from(2);
         }
@@ -85,9 +91,13 @@ fn serve_migration_preview(database: &Path, dist: &Path, xray: Option<&Path>) ->
 }
 
 fn serve_preview(app: Result<axum::Router, Box<dyn std::error::Error>>) -> Result<(), Box<dyn std::error::Error>> {
+    serve_on_loopback(app, 0)
+}
+
+fn serve_on_loopback(app: Result<axum::Router, Box<dyn std::error::Error>>, port: u16) -> Result<(), Box<dyn std::error::Error>> {
     let app = app?;
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
-        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
         println!("Local panel preview listening on http://{}", listener.local_addr()?);
         axum::serve(listener, app).await?;
         Ok(())
