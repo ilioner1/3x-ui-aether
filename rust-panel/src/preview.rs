@@ -136,6 +136,8 @@ fn build_router(
             .route(&route("panel/api/clients/add"), post(create_client))
             .route(&route("panel/api/clients/update"), post(edit_client_query))
             .route(&route("panel/api/clients/update/{email}"), post(edit_client_path))
+            .route(&route("panel/api/clients/del"), post(delete_client_query))
+            .route(&route("panel/api/clients/del/{email}"), post(delete_client_path))
     } else {
         app
     };
@@ -399,6 +401,42 @@ async fn edit_client(
     }
     let binary = state.xray_binary.clone().ok_or(StatusCode::NOT_IMPLEMENTED)?;
     snapshot_db(state, true, move |db| crate::client_write::edit(db, &binary, &query.email, input, unix_time_millis()?)).await?;
+    Ok(Json(success(Value::Null)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClientDeleteQuery {
+    #[serde(default)]
+    email: String,
+    keep_traffic: Option<String>,
+}
+
+async fn delete_client_query(
+    State(state): State<Preview>, headers: HeaderMap, Query(query): Query<ClientDeleteQuery>,
+) -> HttpResult<Json<Value>> {
+    delete_client(state, headers, query).await
+}
+
+async fn delete_client_path(
+    State(state): State<Preview>, headers: HeaderMap, RoutePath(email): RoutePath<String>,
+    Query(mut query): Query<ClientDeleteQuery>,
+) -> HttpResult<Json<Value>> {
+    query.email = email;
+    delete_client(state, headers, query).await
+}
+
+async fn delete_client(
+    state: Preview, headers: HeaderMap, query: ClientDeleteQuery,
+) -> HttpResult<Json<Value>> {
+    require_owner(&state, &headers, true).await?;
+    if query.email.is_empty() {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let binary = state.xray_binary.clone().ok_or(StatusCode::NOT_IMPLEMENTED)?;
+    snapshot_db(state, true, move |db| {
+        crate::client_write::delete(db, &binary, &query.email, query.keep_traffic.as_deref() == Some("1"))
+    }).await?;
     Ok(Json(success(Value::Null)))
 }
 

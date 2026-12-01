@@ -200,6 +200,68 @@ pub(crate) fn edit(db: &mut Connection, binary: &Path, email: &str, input: EditC
     tx.commit().map_err(internal)
 }
 
+pub(crate) fn delete(db: &mut Connection, binary: &Path, email: &str, keep_traffic: bool) -> Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(internal)?;
+    let id = existing_id(&tx, email)?.ok_or(StatusCode::NOT_FOUND)?;
+    let guarded: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM clients WHERE id=?1 AND COALESCE(group_name,'')<>'')
+             OR EXISTS(SELECT 1 FROM delegated_clients WHERE client_id=?1)
+             OR EXISTS(SELECT 1 FROM client_inbounds ci JOIN inbounds i ON i.id=ci.inbound_id
+                 WHERE ci.client_id=?1 AND
+                   (i.node_id IS NOT NULL OR i.protocol NOT IN ('vless','vmess','trojan','masque','hysteria','shadowsocks')))",
+        [id], |row| row.get(0),
+    ).map_err(internal)?;
+    if guarded {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let changes = {
+        let mut query = tx.prepare(
+            "SELECT i.id, COALESCE(i.settings,'') FROM client_inbounds AS ci
+             JOIN inbounds AS i ON i.id=ci.inbound_id WHERE ci.client_id=?1",
+        ).map_err(internal)?;
+        let rows = query.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(internal)?;
+        let mut changes = Vec::new();
+        for row in rows {
+            let (inbound, raw) = row.map_err(internal)?;
+            if raw.is_empty() { continue; }
+            let mut value: Value = serde_json::from_str(&raw).map_err(invalid)?;
+            if let Some(peers) = value.get_mut("clients").and_then(Value::as_array_mut) {
+                let previous = peers.len();
+                peers.retain(|peer| peer["email"].as_str() != Some(email));
+                if peers.len() != previous {
+                    changes.push((inbound, value.to_string()));
+                }
+            }
+        }
+        changes
+    };
+    for change in changes {
+        tx.execute("UPDATE inbounds SET settings=?2 WHERE id=?1", change).map_err(internal)?;
+    }
+    tx.execute(
+        "DELETE FROM client_hwids WHERE sub_id IN (SELECT sub_id FROM clients WHERE id=?1 AND COALESCE(sub_id,'')<>'')
+           AND NOT EXISTS (SELECT 1 FROM clients other JOIN clients target ON target.sub_id=other.sub_id
+                           WHERE target.id=?1 AND other.id<>?1)",
+        [id],
+    ).map_err(internal)?;
+    tx.execute("DELETE FROM client_external_links WHERE client_id=?1", [id]).map_err(internal)?;
+    tx.execute("DELETE FROM client_inbounds WHERE client_id=?1", [id]).map_err(internal)?;
+    if !keep_traffic {
+        for sql in [
+            "DELETE FROM client_traffics WHERE email=?1",
+            "DELETE FROM client_global_traffics WHERE email=?1",
+            "DELETE FROM inbound_client_ips WHERE client_email=?1",
+            "DELETE FROM node_client_traffics WHERE email=?1",
+        ] {
+            tx.execute(sql, [email]).map_err(internal)?;
+        }
+    }
+    tx.execute("DELETE FROM clients WHERE id=?1", [id]).map_err(internal)?;
+    check_config(&tx, binary)?;
+    tx.commit().map_err(internal)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use std::{fs, os::unix::fs::PermissionsExt};
@@ -227,7 +289,7 @@ if grep -q rejected "$4"; then exit 13; fi
              CREATE TABLE clients (id INTEGER PRIMARY KEY, email TEXT, sub_id TEXT,
                  uuid TEXT, password TEXT, auth TEXT, reverse TEXT, comment TEXT,
                  enable INTEGER, total_gb INTEGER, expiry_time INTEGER, created_at INTEGER,
-                 updated_at INTEGER, tg_id INTEGER);
+                 updated_at INTEGER, tg_id INTEGER, group_name TEXT);
              CREATE TABLE client_inbounds (client_id INTEGER,inbound_id INTEGER,flow_override TEXT,created_at INTEGER);
              CREATE TABLE client_traffics (inbound_id INTEGER,email TEXT,enable INTEGER,up INTEGER,down INTEGER,
                  expiry_time INTEGER,total INTEGER);
@@ -235,7 +297,11 @@ if grep -q rejected "$4"; then exit 13; fi
              CREATE TABLE outbound_subscriptions (enabled INTEGER);
              CREATE TABLE delegated_clients (client_id INTEGER);
              CREATE TABLE inbound_fallbacks (id INTEGER);
-             CREATE TABLE nodes (id INTEGER);"
+             CREATE TABLE nodes (id INTEGER);
+             CREATE TABLE client_hwids (sub_id TEXT);
+             CREATE TABLE client_external_links (client_id INTEGER);
+             CREATE TABLE inbound_client_ips (client_email TEXT);
+             CREATE TABLE node_client_traffics (email TEXT);"
         ).unwrap();
         let request = |email| serde_json::from_value(json!({
             "client":{"email":email,"totalGB":4294967296_i64},"inboundIds":[1,2,2]
@@ -261,5 +327,15 @@ if grep -q rejected "$4"; then exit 13; fi
         let config = crate::runtime_config::render_now(&db).unwrap();
         assert_eq!(config["inbounds"][0]["settings"]["clients"], json!([]));
         assert_eq!(config["inbounds"][1]["settings"]["clients"], json!([]));
+        db.execute("INSERT INTO client_hwids VALUES (?1)", [&original.1]).unwrap();
+        db.execute("INSERT INTO clients (id,email,sub_id) VALUES (9,'shared',?1)", [&original.1]).unwrap();
+        delete(&mut db, &binary, "existing", true).unwrap();
+        for table in ["client_traffics", "client_hwids"] {
+            let count: i64 = db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0)).unwrap();
+            assert_eq!(count, 1);
+        }
+        delete(&mut db, &binary, "shared", false).unwrap();
+        let count: i64 = db.query_row("SELECT count(*) FROM client_hwids", [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 0);
     }
 }
