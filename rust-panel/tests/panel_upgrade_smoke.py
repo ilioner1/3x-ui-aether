@@ -225,10 +225,18 @@ def check_restricted_owner(rust, candidate, frontend, xray, log):
         with adapter.open(urllib.request.Request(api + "admins", headers=headers), timeout=5) as response:
             assert isinstance(json.load(response), list)
         form = b"xraySetting=%7B%22routing%22%3A%7B%22rules%22%3A%5B%5D%7D%7D"
+        mint = b"name=escape-test&scope=admin&expiresAt=0"
         for method, endpoint, data, status in (
+            ("POST", api + "api-tokens", mint, 403),
+            ("GET", api + "inbounds", None, 403),
             ("GET", api + "outbounds", None, 403),
             ("GET", api + "routing", None, 403),
             ("POST", api + "routing", form, 403),
+            ("GET", base + "panel/api/setting/apiTokens", None, 401),
+            ("POST", base + "panel/api/setting/apiTokens/create", mint, 401),
+            ("POST", base + "panel/api/setting/apiTokens/setEnabled/1", b"enabled=true", 401),
+            ("GET", base + "panel/api/inbounds/list", None, 401),
+            ("POST", base + "panel/api/inbounds/add", b"remark=escape-test", 401),
             ("GET", base + "panel/api/xray/getDefaultJsonConfig", None, 401),
             ("POST", base + "panel/api/xray/", b"", 401),
             ("POST", base + "panel/api/xray/update", form, 401),
