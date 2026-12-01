@@ -57,6 +57,6 @@ The two HTTP listeners become ready after Xray and all configured Aether sidecar
 ./xui-rust-panel serve-migration-preview ./x-ui-candidate.db ./frontend-dist
 ```
 
-The first command prints a generated password once. Save it privately. Use it with a JSON POST containing `username` and `password` to `<panel-base-path>/restricted/api/login/office`. The response contains a token to send in an `Authorization: Bearer` header for the restricted API. A restricted owner can manage delegated admins and their quotas. Master settings and network configuration require the master session.
+The first command prints a generated password once. Save it privately. Use it with a JSON POST containing `username` and `password` to `<panel-base-path>/restricted/api/login/office`. The response contains a token to send in an `Authorization: Bearer` header for the restricted API. A restricted owner can manage delegated admins and their quotas. Reading and modifying Xray routing, inbounds and outbounds require the master session.
 
 This preview has an API login. There is no separate browser login page for the restricted role. Account creation is persisted on the staged database. Each migration-preview instance makes its own copy for API changes.

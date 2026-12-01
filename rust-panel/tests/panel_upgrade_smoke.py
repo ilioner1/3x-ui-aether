@@ -198,7 +198,7 @@ def subscription_at(origin):
     return body
 
 
-def check_restricted_owner(rust, candidate, frontend, log):
+def check_restricted_owner(rust, candidate, frontend, xray, log):
     command = [rust, "create-restricted-owner", candidate, "delegated-office", "office-owner"]
     created = subprocess.run(command, check=True, capture_output=True, timeout=30)
     account = json.loads(created.stdout)
@@ -207,7 +207,7 @@ def check_restricted_owner(rust, candidate, frontend, log):
     duplicate = subprocess.run(command, capture_output=True, timeout=30)
     assert duplicate.returncode != 0 and not duplicate.stdout
 
-    with process([rust, "serve-migration-preview", candidate, frontend], log) as child:
+    with process([rust, "serve-migration-preview", candidate, frontend, xray], log) as child:
         origin = rust_origin(child, log)
         base = origin + BASE
         api = base + "restricted/api/"
@@ -224,16 +224,22 @@ def check_restricted_owner(rust, candidate, frontend, log):
         headers = {"Authorization": f"Bearer {token}"}
         with adapter.open(urllib.request.Request(api + "admins", headers=headers), timeout=5) as response:
             assert isinstance(json.load(response), list)
-        for endpoint, status in (
-            (api + "outbounds", 403),
-            (base + "panel/api/xray/getDefaultJsonConfig", 401),
+        form = b"xraySetting=%7B%22routing%22%3A%7B%22rules%22%3A%5B%5D%7D%7D"
+        for method, endpoint, data, status in (
+            ("GET", api + "outbounds", None, 403),
+            ("GET", api + "routing", None, 403),
+            ("POST", api + "routing", form, 403),
+            ("GET", base + "panel/api/xray/getDefaultJsonConfig", None, 401),
+            ("POST", base + "panel/api/xray/", b"", 401),
+            ("POST", base + "panel/api/xray/update", form, 401),
         ):
+            attempt = urllib.request.Request(endpoint, data=data, headers=headers, method=method)
             try:
-                adapter.open(urllib.request.Request(endpoint, headers=headers), timeout=5)
+                adapter.open(attempt, timeout=5)
             except urllib.error.HTTPError as error:
-                assert error.code == status, (endpoint, error.code)
+                assert error.code == status, (method, endpoint, error.code)
             else:
-                raise AssertionError(f"Restricted owner accessed {endpoint}")
+                raise AssertionError(f"Restricted owner accessed {method} {endpoint}")
 
 
 def test_upgrade(rust, legacy, frontend, template):
@@ -275,7 +281,7 @@ def test_upgrade(rust, legacy, frontend, template):
             verify_candidate(browser, base, outbound, routing)
             rust_export = exported_client(browser, base)
         run(rust, "compare-sqlite", source, candidate)
-        check_restricted_owner(rust, candidate, frontend, log)
+        check_restricted_owner(rust, candidate, frontend, legacy.parent / "bin/xray-linux-amd64", log)
 
         with process([legacy], root / "legacy-after.log", env=environment, cwd=root) as child:
             browser, base = sign_in(legacy_origin, child)
