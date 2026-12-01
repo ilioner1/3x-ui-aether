@@ -99,6 +99,8 @@ fn build_router(database: &Path, dist: &Path, writable_snapshot: bool) -> Result
         .route(&route("panel/"), get(panel))
         .route(&route("panel/api"), any(unimplemented_api))
         .route(&route("panel/api/{*path}"), any(unimplemented_api))
+        .route(&route("panel/api/xray/"), post(read_xray_settings))
+        .route(&route("panel/api/xray/getDefaultJsonConfig"), get(read_default_xray_settings))
         .route(&route("panel/{*path}"), get(panel))
         .nest_service(&route("assets"), ServeDir::new(dist.join("assets")))
         .nest_service(&route("icons"), ServeDir::new(dist.join("icons")));
@@ -217,6 +219,28 @@ async fn two_factor_enabled(State(state): State<Preview>, headers: HeaderMap) ->
         enabled(&open_database(&path)?, "twoFactorEnable")
     }).await.map_err(internal)?.map_err(internal)?;
     response(&state, Json(success(enabled)), None)
+}
+
+async fn read_xray_settings(State(state): State<Preview>, headers: HeaderMap) -> HttpResult<Response> {
+    if !logged_in(&state, &headers).await? {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    check_csrf(&state, &headers)?;
+    let path = state.database.clone();
+    let payload = tokio::task::spawn_blocking(move || {
+        let mut db = open_database(&path).map_err(internal)?;
+        let settings = crate::xray_settings::read_settings(&mut db).map_err(internal)?;
+        serde_json::to_string(&settings).map_err(internal)
+    }).await.map_err(internal)??;
+    response(&state, Json(success(payload)), None)
+}
+
+async fn read_default_xray_settings(State(state): State<Preview>, headers: HeaderMap) -> HttpResult<Response> {
+    if !logged_in(&state, &headers).await? {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let template = crate::xray_settings::default_template().map_err(internal)?;
+    response(&state, Json(success(template)), None)
 }
 
 async fn unimplemented_api(State(state): State<Preview>, headers: HeaderMap) -> HttpResult<StatusCode> {
@@ -554,6 +578,23 @@ mod tests {
         for page in ["index.html", "login.html"] {
             std::fs::write(temp.path().join(page), "<html><head></head><body></body></html>").unwrap();
         }
+        db.execute_batch(
+            "CREATE TABLE inbounds (id INTEGER, tag TEXT, protocol TEXT, settings TEXT);"
+        ).unwrap();
+        db.execute(
+            "INSERT INTO inbounds VALUES (9, 'local-vless', 'vless', ?1)",
+            [r#"{"clients":[{"reverse":{"tag":" client-reverse "}}]}"#],
+        ).unwrap();
+        let original_config = json!({
+            "outbounds": [{"protocol":"aether","tag":"saved","settings":{"extension":{"values":[1,2,3]}}}],
+            "routing": {"rules":[{"outboundTag":"saved"},{"outboundTag":"direct"}]},
+            "customExtension": {"preserved": true}
+        });
+        let wrapped = json!({"xraySetting": json!({"xraySetting": original_config.to_string()})});
+        db.execute(
+            "INSERT INTO settings VALUES (2, 'xrayTemplateConfig', ?1)",
+            [wrapped.to_string()],
+        ).unwrap();
         let staging = MigrationPreview::from_database(&source_path, temp.path()).unwrap();
         let app = &staging.app;
         let csrf = app.clone().oneshot(Request::builder().uri("/saved/csrf-token")
@@ -568,6 +609,24 @@ mod tests {
         let csrf = app.clone().oneshot(Request::builder().uri("/saved/csrf-token")
             .header(header::COOKIE, &owner).body(Body::empty()).unwrap()).await.unwrap();
         let token = response_json(csrf).await["obj"].as_str().unwrap().to_owned();
+
+        let read_saved = app.clone().oneshot(json_request(
+            "POST", "/saved/panel/api/xray/", &owner, &token, Value::Null,
+        )).await.unwrap();
+        assert_eq!(read_saved.status(), StatusCode::OK);
+        let wire = response_json(read_saved).await;
+        let settings: Value = serde_json::from_str(wire["obj"].as_str().unwrap()).unwrap();
+        assert_eq!(settings["xraySetting"], original_config);
+        assert_eq!(settings["inboundTags"], json!(["local-vless"]));
+        assert_eq!(settings["clientReverseTags"], json!(["client-reverse"]));
+        let bad_csrf = app.clone().oneshot(json_request(
+            "POST", "/saved/panel/api/xray/", &owner, "invalid", Value::Null,
+        )).await.unwrap();
+        assert_eq!(bad_csrf.status(), StatusCode::FORBIDDEN);
+        let defaults = app.clone().oneshot(json_request(
+            "GET", "/saved/panel/api/xray/getDefaultJsonConfig", &owner, &token, Value::Null,
+        )).await.unwrap();
+        assert!(response_json(defaults).await["obj"]["outbounds"].is_array());
 
         let added = app.clone().oneshot(json_request("POST", "/saved/panel/api/restricted-owners", &owner, &token, json!({
             "username":"limited", "loginSlug":"limited-login", "password":"limited account password"

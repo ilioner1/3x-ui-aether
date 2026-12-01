@@ -33,7 +33,7 @@ fn inspect_snapshot(db: &Connection) -> Result<Inventory, Box<dyn Error>> {
             |row| row.get(0),
         )
         .optional()?;
-    let template: Option<Value> = template.as_deref().map(serde_json::from_str).transpose()?;
+    let template: Option<Value> = template.as_deref().map(crate::xray_settings::parse_template).transpose()?;
     let count = |sql| db.query_row(sql, [], |row| row.get::<_, u64>(0));
     let array_count = |pointer| -> Result<Option<usize>, io::Error> {
         match template.as_ref().and_then(|value| value.pointer(pointer)) {
@@ -45,14 +45,6 @@ fn inspect_snapshot(db: &Connection) -> Result<Inventory, Box<dyn Error>> {
             )),
         }
     };
-    if template.as_ref().is_some_and(|value| !value.is_object()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Expected an object for the stored Xray template",
-        )
-        .into());
-    }
-
     Ok(Inventory {
         owners: count("SELECT count(*) FROM users")?,
         clients: count("SELECT count(*) FROM clients")?,
