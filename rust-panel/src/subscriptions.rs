@@ -120,7 +120,7 @@ fn render(db: &mut Connection, id: &str, host: &str) -> Result<String> {
                     COALESCE(t.enable,1), COALESCE(t.up,0), COALESCE(t.down,0),
                     EXISTS(SELECT 1 FROM hosts AS h WHERE h.inbound_id=i.id),
                     EXISTS(SELECT 1 FROM inbound_fallbacks AS f WHERE f.child_id=i.id),
-                    COALESCE(t.total,0), COALESCE(t.expiry_time,0), COALESCE(ci.flow_override,''), COALESCE(i.disable_flow,0)
+                    COALESCE(t.total,0), COALESCE(t.expiry_time,0), COALESCE(ci.flow_override,''), COALESCE(i.disable_flow,0), COALESCE(c.security,'')
              FROM clients AS c
              JOIN client_inbounds AS ci ON ci.client_id=c.id
              JOIN inbounds AS i ON i.id=ci.inbound_id
@@ -168,10 +168,16 @@ fn render(db: &mut Connection, id: &str, host: &str) -> Result<String> {
             let credential: String = row.get(if protocol == "trojan" { 6 } else { 5 }).map_err(internal)?;
             let flow: String = row.get(22).map_err(internal)?;
             let disable_flow: bool = row.get(23).map_err(internal)?;
-            output.push_str(&share_link(&protocol, &credential, &destination, port, &label,
-                &serde_json::from_str(&stream).map_err(internal)?,
-                &serde_json::from_str(&protocol_settings).map_err(internal)?,
-                id, if disable_flow { "" } else { &flow })?);
+            let stream = serde_json::from_str(&stream).map_err(internal)?;
+            let settings = serde_json::from_str(&protocol_settings).map_err(internal)?;
+            let link = if protocol == "vmess" {
+                let security: String = row.get(24).map_err(internal)?;
+                vmess_link(&credential, &destination, port, &label, &stream, &security)?
+            } else {
+                share_link(&protocol, &credential, &destination, port, &label,
+                    &stream, &settings, id, if disable_flow { "" } else { &flow })?
+            };
+            output.push_str(&link);
             output.push('\n');
         }
     }
@@ -183,6 +189,46 @@ fn render(db: &mut Connection, id: &str, host: &str) -> Result<String> {
     } else {
         Ok(output)
     }
+}
+
+fn vmess_link(
+    credential: &str, host: &str, port: u16, label: &str, stream: &Value, cipher: &str,
+) -> Result<String> {
+    let security = text(stream, "/security");
+    if !matches!(security, "" | "none" | "tls") {
+        return Err(StatusCode::NOT_IMPLEMENTED);
+    }
+    // The string-link transports share the same path, host and TLS hints.
+    let link = share_link("trojan", credential, host, port, "", stream,
+        &Value::Null, "", "")?;
+    let query = link.split_once('?').ok_or(StatusCode::INTERNAL_SERVER_ERROR)?.1;
+    let params: BTreeMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+    let value = |key| params.get(key).map(|value| value.as_ref()).unwrap_or_default();
+    let transport = value("type");
+    let header = match transport {
+        "tcp" => text(stream, "/tcpSettings/header/type"),
+        "grpc" if value("mode") == "multi" => "multi",
+        _ => "none",
+    };
+    let cipher = if matches!(cipher, "" | "none" | "zero") { "auto" } else { cipher };
+    let mut vmess = serde_json::json!({
+        "v":"2", "add":host.trim_start_matches('[').trim_end_matches(']'), "port":port, "type":header,
+        "net":transport, "tls":security, "id":credential, "scy":cipher, "ps":label
+    });
+    if transport == "grpc" {
+        vmess["path"] = value("serviceName").into();
+        vmess["authority"] = value("authority").into();
+    } else if matches!(transport, "ws" | "httpupgrade") {
+        vmess["path"] = value("path").into();
+        vmess["host"] = value("host").into();
+    }
+    for key in ["sni", "alpn", "fp"] {
+        if params.contains_key(key) {
+            vmess[key] = value(key).into();
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&vmess).map_err(internal)?;
+    Ok(format!("vmess://{}", BASE64.encode(&bytes)))
 }
 
 fn encode(input: &str, spaces_as_plus: bool) -> String {
@@ -322,7 +368,7 @@ mod tests {
         db.execute_batch(r#"
              CREATE TABLE settings (id INTEGER, key TEXT, value TEXT);
              CREATE TABLE clients (id INTEGER, email TEXT, sub_id TEXT, uuid TEXT, password TEXT,
-                 limit_hwid INTEGER, enable INTEGER, expiry_time INTEGER, total_gb INTEGER);
+                 limit_hwid INTEGER, enable INTEGER, expiry_time INTEGER, total_gb INTEGER, security TEXT);
              CREATE TABLE client_inbounds (client_id INTEGER, inbound_id INTEGER, flow_override TEXT);
              CREATE TABLE inbounds (id INTEGER, protocol TEXT, port INTEGER, remark TEXT, stream_settings TEXT,
                  settings TEXT, listen TEXT, node_id INTEGER, share_addr_strategy TEXT, share_addr TEXT,
@@ -335,7 +381,7 @@ mod tests {
              CREATE TABLE client_external_links (client_id INTEGER);
              CREATE TABLE delegated_clients (client_id INTEGER, initial_email TEXT);
              INSERT INTO settings VALUES (1,'subPath','/legacy/sub/'),(2,'subEncrypt','true');
-             INSERT INTO clients VALUES (4,'test','old-id','existing-uuid','',0,1,0,0);
+             INSERT INTO clients VALUES (4,'test','old-id','existing-uuid','',0,1,0,0,'');
              INSERT INTO client_inbounds VALUES (4,7,'');
              INSERT INTO inbounds VALUES (7,'vless',2083,'Office','{"network":"ws","security":"tls","wsSettings":{"path":"/fixed"}}',
                  '{}','',NULL,'custom','cdn.example.test',1,0,1,0);
@@ -366,6 +412,14 @@ mod tests {
         ).unwrap();
         assert!(trojan.starts_with("trojan://auth%2F%3D%3D@[2001:db8::1]:443?"));
         assert!(trojan.contains("mode=multi"));
+        let vmess = vmess_link("existing-vmess", "example.test", 2083, "Office",
+            &json!({"network":"ws","security":"tls","wsSettings":{"path":"/old"}}), "zero",
+        ).unwrap();
+        let data = BASE64.decode(vmess.strip_prefix("vmess://").unwrap().as_bytes()).unwrap();
+        let data: Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(data["id"], "existing-vmess");
+        assert_eq!(data["path"], "/old");
+        assert_eq!(data["scy"], "auto");
         let reality = share_link("vless", "existing-uuid", "example.test", 443, "Reality",
             &json!({"network":"tcp","security":"reality","realitySettings":{
                 "privateKey":"never-link", "serverNames":["sni.example.test"], "shortIds":["abcd"],
