@@ -1,0 +1,44 @@
+name: Verify live restricted owner update
+on:
+  push:
+    branches: [verify/restricted-owner-live]
+permissions:
+  contents: read
+jobs:
+  switch:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install published update on a running stable service and restore it
+        run: |
+          set -Eeuo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/ilioner1/3x-ui-aether/releases/download/v3.11.0-aether.16/x-ui-linux-amd64.tar.gz -o old.tar.gz
+          echo '1de4f53281e00c873ecad80b3c5d533a7c655e43ead2bbc2ff986470adb8b7f4  old.tar.gz' | sha256sum -c
+          sudo tar -xzf old.tar.gz -C /usr/local
+          sudo /usr/local/x-ui/x-ui setting -port 18539 -listenIP 127.0.0.1 -webBasePath /existing/
+          sudo python3 - <<'PY'
+          import sqlite3
+          with sqlite3.connect('/etc/x-ui/x-ui.db') as db:
+              db.execute("INSERT INTO delegated_groups (id,name) VALUES (19,'Preserved group')")
+          PY
+          printf '[Service]\nWorkingDirectory=/usr/local/x-ui\nExecStart=/usr/local/x-ui/x-ui\n' | sudo tee /run/systemd/system/x-ui.service >/dev/null
+          sudo systemctl daemon-reload
+          sudo systemctl start x-ui
+          url=http://127.0.0.1:18539/existing
+          curl --retry 15 --retry-connrefused --retry-delay 1 -fsS "$url/csrf-token" >/dev/null
+          curl -fsSL --retry 4 https://github.com/ilioner1/3x-ui-aether/releases/download/v3.11.0-aether.16-owner.1/update-restricted-owner.sh -o update.sh
+          sudo bash update.sh
+          pass=$(sudo cat /etc/x-ui-restricted-owner/login)
+          portal="$url/restricted-owner/"
+          csrf=$(curl -fsS -u "restricted-owner:$pass" "$portal" | sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p')
+          test -n "$csrf"
+          code=$(curl -s -o /dev/null -w '%{http_code}' -u "restricted-owner:$pass" --data-urlencode "csrf=$csrf" -d 'username=office-test&password=integration-test-only&group=19&quota=2&enable=1' "${portal}account")
+          test "$code" = 303
+          sudo /etc/x-ui-restricted-owner/switch rollback
+          curl -fsS "$url/csrf-token" >/dev/null
+          sudo cmp /etc/x-ui-restricted-owner/original /usr/local/x-ui/x-ui
+          sudo python3 - <<'PY'
+          import sqlite3
+          with sqlite3.connect('/etc/x-ui/x-ui.db') as db:
+              assert db.execute("SELECT group_id,quota_bytes FROM delegated_admins WHERE username='office-test'").fetchone() == (19,2*1024**3)
+          PY
