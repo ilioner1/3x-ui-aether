@@ -1,3 +1,4 @@
+import base64
 import json
 import pathlib
 import socket
@@ -7,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 
 
 def available_port():
@@ -151,7 +153,22 @@ with socket.socket() as listener:
                 INSERT INTO inbounds (id,tag,listen,protocol,settings,enable) VALUES
                     (10,'legacy-vless','127.0.0.1','vless','{"decryption":"none","clients":[{"email":"stale"}]}',1);
                 CREATE TABLE outbound_subscriptions (enabled INTEGER);
-                CREATE TABLE inbound_fallbacks (id INTEGER);
+                CREATE TABLE inbound_fallbacks (id INTEGER, child_id INTEGER);
+                CREATE TABLE hosts (inbound_id INTEGER);
+                CREATE TABLE client_external_links (client_id INTEGER);
+                ALTER TABLE delegated_clients ADD COLUMN initial_email TEXT;
+                ALTER TABLE clients ADD COLUMN limit_hwid INTEGER;
+                ALTER TABLE clients ADD COLUMN security TEXT;
+                ALTER TABLE inbounds ADD COLUMN remark TEXT;
+                ALTER TABLE inbounds ADD COLUMN share_addr_strategy TEXT;
+                ALTER TABLE inbounds ADD COLUMN share_addr TEXT;
+                ALTER TABLE inbounds ADD COLUMN exclude_from_sub INTEGER;
+                ALTER TABLE inbounds ADD COLUMN sub_sort_index INTEGER;
+                UPDATE inbounds SET exclude_from_sub=1 WHERE id=9;
+                UPDATE inbounds SET listen='0.0.0.0', remark='Existing VLESS',
+                    stream_settings='{"network":"tcp","security":"none"}' WHERE id=10;
+                INSERT INTO settings VALUES (2,'subPath','/old-links/');
+                INSERT INTO settings VALUES (3,'webBasePath','/old-panel/');
                 CREATE TABLE nodes (id INTEGER);
                 UPDATE inbounds SET listen='127.0.0.1', protocol='mixed',
                     settings='{"auth":"noauth"}', enable=1 WHERE id=9;
@@ -184,12 +201,34 @@ with socket.socket() as listener:
         generated = json.loads((from_db / "xray-source.json").read_text(encoding="utf-8"))
         assert generated["inbounds"][1]["tag"] == "legacy-vless"
         assert generated["routing"]["rules"] == [template["routing"]["rules"][0]]
-        args = [panel, "run-xray-from-sqlite", xray, aether, path / "aether-state", work, from_db / "x-ui.db"]
+        frontend = path / "frontend"
+        frontend.mkdir()
+        for name in ("index.html", "login.html"):
+            (frontend / name).write_text("<html><head></head><body></body></html>", encoding="utf-8")
+        with socket.socket() as reserve_panel, socket.socket() as reserve_sub:
+            reserve_panel.bind(("127.0.0.1", 0))
+            reserve_sub.bind(("127.0.0.1", 0))
+            panel_port = reserve_panel.getsockname()[1]
+            sub_port = reserve_sub.getsockname()[1]
+        args = [
+            panel, "serve-integrated", from_db / "x-ui.db", frontend, "vpn.example.test",
+            str(panel_port), str(sub_port), xray, aether, path / "aether-state", work,
+        ]
         log = path / "supervisor.log"
         with log.open("w", encoding="utf-8") as writer, subprocess.Popen(
             args, stdout=writer, stderr=subprocess.STDOUT,
         ) as runtime:
             try:
+                wait_log(runtime, log, "Rust subscriptions listening")
+                browser = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with browser.open(f"http://127.0.0.1:{panel_port}/old-panel/csrf-token", timeout=5) as response:
+                    assert json.load(response)["success"]
+                with browser.open(f"http://127.0.0.1:{sub_port}/old-links/old-subscription", timeout=5) as response:
+                    links = base64.b64decode(response.read(), validate=True).decode().splitlines()
+                    assert links == [
+                        f"vless://fb365277-c29a-4643-a291-4d204759806a@vpn.example.test:{other_port}"
+                        "?encryption=none&security=none&type=tcp#Existing%20VLESS"
+                    ], links
                 with wait_ready(runtime, port) as sock:
                     sock.settimeout(4)
                     with sock.makefile("rb") as incoming:
@@ -241,6 +280,12 @@ with socket.socket() as listener:
                     runtime.wait()
                     raise
             assert runtime.returncode == 0
+            rendered = json.loads((work / "config.json").read_text(encoding="utf-8"))
+            bridge_port = rendered["outbounds"][1]["settings"]["servers"][0]["port"]
+            for closed in (panel_port, sub_port, next_port, bridge_port):
+                with socket.socket() as probe:
+                    probe.settimeout(1)
+                    assert probe.connect_ex(("127.0.0.1", closed)) != 0, closed
 
 
 if __name__ == "__main__":

@@ -37,20 +37,15 @@ To test an existing raw VLESS or Trojan subscription on the candidate database, 
 
 The subscription preview supports WebSocket, gRPC and HTTP Upgrade with standard TLS settings. Requests with unsupported subscription policies or transports return an HTTP error. The supervisor smoke test uses the previous panel release's Xray binary and a local SOCKS test sidecar.
 
-## Reversible HTTP panel trial on Linux x86_64
+## Run the Rust panel, subscriptions and runtime together
 
-Use this trial with the released systemd panel bound to `127.0.0.1` over HTTP. An existing TLS reverse proxy can continue to serve the original URL. Direct TLS and public Go listeners are outside the trial's scope.
-
-From the verified and extracted archive, give the script the active SQLite path, actual Go web port and an unused loopback port. Replace the sample ports with yours.
+This Linux test mode serves the read-only panel and supported raw subscriptions on separate loopback ports. Its Rust supervisor starts Xray and the Aether sidecars from the same staged SQLite database. Keep the Go installation on its normal ports and use a test snapshot configured with distinct test inbound ports, or run on a separate machine. This mode does not support a production service replacement, full subscription format parity or live traffic accounting.
 
 ```sh
-sudo ./rust-trial.sh start /etc/x-ui/x-ui.db 2053 12053
+umask 077
+install -d -m 700 ./runtime ./aether-state
+./xui-rust-panel serve-integrated ./candidate/x-ui.db ./frontend-dist proxy.example.com \
+  18080 18081 /path/to/xray /path/to/aether ./aether-state ./runtime
 ```
 
-The trial restarts Go on the unused port and starts the read-only Rust panel on the original port with a private SQLite snapshot. Xray, Aether and subscriptions still run under Go. Moving Go briefly restarts its managed services. Log in again to test the Rust panel. The original port is restored after 15 minutes or immediately with:
-
-```sh
-sudo /run/xui-rust-trial/rollback.sh rollback
-```
-
-The trial files and systemd override live in `/run`. A reboot clears them, and the original Go unit follows its existing boot settings.
+The two HTTP listeners become ready after Xray and all configured Aether sidecars start. Send `SIGHUP` to validate and reload Xray configuration from SQLite. If the new generation fails to start, the supervisor attempts to restore the previous runtime configuration. Stop the Rust process to shut down both HTTP listeners and all child processes. Recreate the test instance to change HTTP paths or ports.

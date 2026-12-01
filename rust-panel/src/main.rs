@@ -19,8 +19,26 @@ fn main() -> ExitCode {
         #[cfg(unix)]
         [command, xray, aether, state, work, database] if command == "run-xray-from-sqlite" => {
             runtime_config::from_sqlite(Path::new(database)).and_then(|config|
-                supervise_xray(xray.as_ref(), aether.as_ref(), state.as_ref(), work.as_ref(), config, Some(Path::new(database).to_path_buf())))
+                supervise_xray(xray.as_ref(), aether.as_ref(), state.as_ref(), work.as_ref(), config, Some(Path::new(database).to_path_buf()), None))
         }
+        #[cfg(unix)]
+        [command, database, dist, host, panel_port, subscription_port, xray, aether, state, work]
+            if command == "serve-integrated" => (|| {
+                let database = Path::new(database);
+                let panel = preview::router(database, Path::new(dist))?;
+                let subscriptions = subscriptions::preview(database, &host.to_string_lossy())?;
+                let parse_port = |value: &std::ffi::OsStr| value.to_string_lossy().parse::<std::num::NonZeroU16>();
+                let http = HttpServices {
+                    panel,
+                    subscriptions,
+                    panel_port: parse_port(panel_port)?.get(),
+                    subscription_port: parse_port(subscription_port)?.get(),
+                };
+                supervise_xray(
+                    xray.as_ref(), aether.as_ref(), state.as_ref(), work.as_ref(),
+                    runtime_config::from_sqlite(database)?, Some(database.to_path_buf()), Some(http),
+                )
+            })(),
         #[cfg(target_os = "linux")]
         [command, database, xray, config, destination] if command == "stage-upgrade" => {
             migration::stage_upgrade(
@@ -63,6 +81,8 @@ fn main() -> ExitCode {
             eprintln!("       xui-rust-panel run-xray <xray> <aether> <aether-state> <private-runtime-dir> <exported-config>");
             #[cfg(unix)]
             eprintln!("       xui-rust-panel run-xray-from-sqlite <xray> <aether> <aether-state> <private-runtime-dir> <database>");
+            #[cfg(unix)]
+            eprintln!("       xui-rust-panel serve-integrated <database-copy> <built-ui> <share-host> <panel-port> <subscription-port> <xray> <aether> <aether-state> <runtime-dir>");
             #[cfg(target_os = "linux")]
             eprintln!("       xui-rust-panel stage-upgrade <database> <xray> <exported-config> <new-directory>");
             #[cfg(target_os = "linux")]
@@ -135,7 +155,31 @@ fn run_xray(
         return Err("The input configuration must be outside the generated runtime config path".into());
     }
     let config = serde_json::from_reader(fs::File::open(input)?)?;
-    supervise_xray(xray_binary, aether_binary, aether_state, runtime_dir, config, None)
+    supervise_xray(xray_binary, aether_binary, aether_state, runtime_dir, config, None, None)
+}
+
+#[cfg(unix)]
+struct HttpServices {
+    panel: axum::Router,
+    subscriptions: axum::Router,
+    panel_port: u16,
+    subscription_port: u16,
+}
+
+#[cfg(unix)]
+impl HttpServices {
+    async fn serve(self) -> std::io::Result<()> {
+        use std::net::Ipv4Addr;
+        let panel = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, self.panel_port)).await?;
+        let subscriptions = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, self.subscription_port)).await?;
+        println!("Rust panel listening on http://{}", panel.local_addr()?);
+        println!("Rust subscriptions listening on http://{}", subscriptions.local_addr()?);
+        tokio::try_join!(
+            async { axum::serve(panel, self.panel).await },
+            async { axum::serve(subscriptions, self.subscriptions).await },
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(unix)]
@@ -146,6 +190,7 @@ fn supervise_xray(
     runtime_dir: &Path,
     config: serde_json::Value,
     database: Option<std::path::PathBuf>,
+    http: Option<HttpServices>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::{os::unix::fs::OpenOptionsExt, time::Duration};
     use tokio::signal::unix::{signal, SignalKind};
@@ -177,13 +222,25 @@ fn supervise_xray(
             _ = term.recv() => { drop(startup.await?); return Ok(()); },
             _ = interrupt.recv() => { drop(startup.await?); return Ok(()); },
         };
+        if http.is_some() && !runtime.unavailable_tags().is_empty() {
+            return Err("Integrated startup failed because an Aether route could not start".into());
+        }
         println!("Xray started with {} blocked Aether route(s)", runtime.unavailable_tags().len());
+        let listeners = http.map(|services| tokio::spawn(services.serve()));
+        let http = async {
+            match listeners {
+                Some(task) => task.await.map_err(std::io::Error::other)?,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(http);
         let mut current = config;
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         loop {
             tokio::select! {
                 _ = term.recv() => return Ok(()),
                 _ = interrupt.recv() => return Ok(()),
+                result = &mut http => return Ok(result?),
                 _ = interval.tick() => runtime.check_health()?,
                 _ = hangup.recv() => {
                     let Some(database) = database.clone() else { continue; };
