@@ -10,12 +10,18 @@ fn main() -> ExitCode {
         }
         [command, binary, config] if command == "check-xray" => check_xray(binary.as_ref(), config.as_ref()),
         [command, before, after] if command == "compare-sqlite" => compare_databases(before.as_ref(), after.as_ref()),
-        [command, database, dist] if command == "serve-preview" => serve_preview(database.as_ref(), dist.as_ref()),
+        [command, database, dist] if command == "serve-preview" => {
+            serve_preview(preview::router(database.as_ref(), dist.as_ref()))
+        }
+        [command, database, dist] if command == "serve-migration-preview" => {
+            serve_migration_preview(database.as_ref(), dist.as_ref())
+        }
         _ => {
             eprintln!("Usage: xui-rust-panel inspect-sqlite <database-copy>");
             eprintln!("       xui-rust-panel check-xray <xray-binary> <config-copy>");
             eprintln!("       xui-rust-panel compare-sqlite <before-copy> <after-copy>");
             eprintln!("       xui-rust-panel serve-preview <database-copy> <built-ui>");
+            eprintln!("       xui-rust-panel serve-migration-preview <database> <built-ui>");
             return ExitCode::from(2);
         }
     };
@@ -28,11 +34,16 @@ fn main() -> ExitCode {
     }
 }
 
-fn serve_preview(database: &Path, dist: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let app = preview::router(database, dist)?;
+fn serve_migration_preview(database: &Path, dist: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let staging = preview::MigrationPreview::from_database(database, dist)?;
+    serve_preview(Ok(staging.app.clone()))
+}
+
+fn serve_preview(app: Result<axum::Router, Box<dyn std::error::Error>>) -> Result<(), Box<dyn std::error::Error>> {
+    let app = app?;
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-        println!("Read-only UI preview listening on http://{}", listener.local_addr()?);
+        println!("Local panel preview listening on http://{}", listener.local_addr()?);
         axum::serve(listener, app).await?;
         Ok(())
     })

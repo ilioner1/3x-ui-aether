@@ -8,7 +8,7 @@ use std::{
 };
 
 use axum::{
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, Path as RoutePath, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{any, get, post},
@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 use sha1::Sha1;
 use subtle::ConstantTimeEq;
 use tower_http::services::ServeDir;
+use crate::{permissions::Role, restricted_api, restricted_owner};
 
 const COOKIE: &str = "xui_rust_preview";
 const SESSION_TTL: Duration = Duration::from_secs(30 * 60);
@@ -43,6 +44,47 @@ struct Session {
 }
 
 pub fn router(database: &Path, dist: &Path) -> Result<Router, Box<dyn std::error::Error>> {
+    build_router(database, dist, false)
+}
+
+/// Run mutable account operations exclusively on a snapshot owned by this process.
+pub struct MigrationPreview {
+    pub app: Router,
+    snapshot: tempfile::TempDir,
+}
+
+impl MigrationPreview {
+    pub fn from_database(source: &Path, dist: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        let snapshot = tempfile::tempdir()?;
+        let path = snapshot.path().join("x-ui.db");
+        let source = open_database(source)?;
+        let mut copy = Connection::open(&path)?;
+        {
+            let backup = rusqlite::backup::Backup::new(&source, &mut copy)?;
+            let started = Instant::now();
+            loop {
+                match backup.step(128)? {
+                    rusqlite::backup::StepResult::Done => break,
+                    rusqlite::backup::StepResult::More => {},
+                    _ => std::thread::sleep(Duration::from_millis(20)),
+                }
+                if started.elapsed() > Duration::from_secs(30) {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "SQLite snapshot timed out").into());
+                }
+            }
+        }
+        restricted_owner::migrate(&mut copy)?;
+        drop(copy);
+        let app = build_router(&path, dist, true)?;
+        Ok(Self { app, snapshot })
+    }
+
+    pub fn snapshot_path(&self) -> PathBuf {
+        self.snapshot.path().join("x-ui.db")
+    }
+}
+
+fn build_router(database: &Path, dist: &Path, writable_snapshot: bool) -> Result<Router, Box<dyn std::error::Error>> {
     let database = database.canonicalize()?;
     let dist = dist.canonicalize()?;
     for file in ["index.html", "login.html"] {
@@ -81,11 +123,22 @@ pub fn router(database: &Path, dist: &Path) -> Result<Router, Box<dyn std::error
         let destination = base.clone();
         app.route(base.trim_end_matches('/'), get(move || async move { Redirect::temporary(&destination) }))
     };
-    Ok(app.layer(DefaultBodyLimit::max(16 * 1024))
+    let app = if writable_snapshot {
+        app.route(&route("panel/api/restricted-owners"), get(list_restricted).post(create_restricted))
+            .route(&route("panel/api/restricted-owners/{id}"), post(update_restricted).delete(delete_restricted))
+    } else {
+        app
+    };
+    let restricted = writable_snapshot.then(|| restricted_api::router(database.clone()));
+    let app: Router = app.layer(DefaultBodyLimit::max(16 * 1024))
         .with_state(Preview {
             database, dist, base: base.clone(), sessions: Arc::new(Mutex::new(HashMap::new())),
             last_login: Arc::new(Mutex::new(None)),
-        }))
+        });
+    Ok(match restricted {
+        Some(restricted) => app.nest(&route("restricted/api"), restricted),
+        None => app,
+    })
 }
 
 async fn index(State(state): State<Preview>, headers: HeaderMap) -> HttpResult<Response> {
@@ -188,6 +241,101 @@ async fn unimplemented_api(State(state): State<Preview>, headers: HeaderMap) -> 
         return Err(StatusCode::UNAUTHORIZED);
     }
     Ok(StatusCode::NOT_IMPLEMENTED)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestrictedInput {
+    login_slug: String,
+    username: String,
+    password: Option<String>,
+}
+
+async fn list_restricted(State(state): State<Preview>, headers: HeaderMap) -> HttpResult<Json<Value>> {
+    require_owner(&state, &headers, false).await?;
+    let base = state.base.clone();
+    snapshot_db(state, false, move |db| {
+        let accounts = restricted_owner::list(db, Role::Owner).map_err(internal)?;
+        Ok(Json(success(accounts.into_iter().map(|account| json!({
+            "id": account.id, "username": account.username, "loginSlug": account.login_slug,
+            "loginPath": format!("{base}restricted/api/login/{}", account.login_slug),
+        })).collect::<Vec<_>>())))
+    }).await
+}
+
+async fn create_restricted(
+    State(state): State<Preview>, headers: HeaderMap, Json(input): Json<RestrictedInput>,
+) -> HttpResult<(StatusCode, Json<Value>)> {
+    require_owner(&state, &headers, true).await?;
+    let id = store_restricted(state, None, input).await?;
+    Ok((StatusCode::CREATED, Json(success(json!({"id": id})))))
+}
+
+async fn update_restricted(
+    State(state): State<Preview>, headers: HeaderMap, RoutePath(id): RoutePath<i64>,
+    Json(input): Json<RestrictedInput>,
+) -> HttpResult<Json<Value>> {
+    require_owner(&state, &headers, true).await?;
+    store_restricted(state, Some(id), input).await?;
+    Ok(Json(success(Value::Null)))
+}
+
+async fn delete_restricted(
+    State(state): State<Preview>, headers: HeaderMap, RoutePath(id): RoutePath<i64>,
+) -> HttpResult<Json<Value>> {
+    require_owner(&state, &headers, true).await?;
+    snapshot_db(state, true, move |db| {
+        restricted_owner::remove(db, Role::Owner, id).map_err(account_error)?;
+        Ok(Json(success(Value::Null)))
+    }).await
+}
+
+async fn store_restricted(state: Preview, id: Option<i64>, input: RestrictedInput) -> HttpResult<i64> {
+    snapshot_db(state, true, move |db| {
+        restricted_owner::save(db, Role::Owner, id, restricted_owner::AccountChange {
+            login_slug: &input.login_slug, username: &input.username, password: input.password.as_deref(),
+        }).map_err(account_error)
+    }).await
+}
+
+async fn require_owner(state: &Preview, headers: &HeaderMap, csrf: bool) -> HttpResult<()> {
+    if !logged_in(state, headers).await? {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    if csrf {
+        check_csrf(state, headers)?;
+    }
+    Ok(())
+}
+
+async fn snapshot_db<T: Send + 'static>(
+    state: Preview,
+    write: bool,
+    operation: impl FnOnce(&mut Connection) -> HttpResult<T> + Send + 'static,
+) -> HttpResult<T> {
+    tokio::task::spawn_blocking(move || {
+        let flags = if write { OpenFlags::SQLITE_OPEN_READ_WRITE } else { OpenFlags::SQLITE_OPEN_READ_ONLY };
+        let mut db = Connection::open_with_flags(state.database, flags).map_err(internal)?;
+        db.busy_timeout(Duration::from_secs(2)).map_err(internal)?;
+        operation(&mut db)
+    }).await.map_err(internal)?
+}
+
+fn account_error(error: Box<dyn std::error::Error>) -> StatusCode {
+    if let Some(error) = error.downcast_ref::<io::Error>() {
+        return match error.kind() {
+            io::ErrorKind::InvalidInput => StatusCode::UNPROCESSABLE_ENTITY,
+            io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+            io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+    }
+    if let Some(rusqlite::Error::SqliteFailure(error, _)) = error.downcast_ref::<rusqlite::Error>() {
+        if error.code == rusqlite::ErrorCode::ConstraintViolation {
+            return StatusCode::CONFLICT;
+        }
+    }
+    StatusCode::INTERNAL_SERVER_ERROR
 }
 
 fn open_database(path: &Path) -> rusqlite::Result<Connection> {
@@ -404,5 +552,81 @@ mod tests {
         assert_eq!(app.clone().oneshot(request("/saved/base/panel/api/server/status")).await.unwrap().status(), 501);
         db.execute("UPDATE users SET login_epoch = login_epoch + 1", []).unwrap();
         assert_eq!(app.oneshot(request("/saved/base/panel/api/server/status")).await.unwrap().status(), 401);
+    }
+
+    #[tokio::test]
+    async fn staged_panel_configures_restricted_owner_and_preserves_source_data() {
+        let temp = tempfile::tempdir().unwrap();
+        let source_path = temp.path().join("original.db");
+        let db = Connection::open(&source_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE settings (id INTEGER, key TEXT, value TEXT);
+             CREATE TABLE users (id INTEGER, username TEXT, login_epoch INTEGER, password TEXT);
+             CREATE TABLE clients (id INTEGER, sub_id TEXT, total_gb INTEGER);
+             INSERT INTO clients VALUES (4, 'existing-subscription', 200);
+             INSERT INTO settings VALUES (1, 'webBasePath', '/saved/');"
+        ).unwrap();
+        db.execute("INSERT INTO users VALUES (1, 'owner', 4, ?1)",
+            [bcrypt::hash("original password", 4).unwrap()]).unwrap();
+        for page in ["index.html", "login.html"] {
+            std::fs::write(temp.path().join(page), "<html><head></head><body></body></html>").unwrap();
+        }
+        let staging = MigrationPreview::from_database(&source_path, temp.path()).unwrap();
+        let app = &staging.app;
+        let csrf = app.clone().oneshot(Request::builder().uri("/saved/csrf-token")
+            .body(Body::empty()).unwrap()).await.unwrap();
+        let guest = session_cookie(csrf.headers());
+        let token = response_json(csrf).await["obj"].as_str().unwrap().to_owned();
+
+        let login = app.clone().oneshot(json_request("POST", "/saved/login", &guest, &token, json!({
+            "username":"owner", "password":"original password"
+        }))).await.unwrap();
+        let owner = session_cookie(login.headers());
+        let csrf = app.clone().oneshot(Request::builder().uri("/saved/csrf-token")
+            .header(header::COOKIE, &owner).body(Body::empty()).unwrap()).await.unwrap();
+        let token = response_json(csrf).await["obj"].as_str().unwrap().to_owned();
+
+        let added = app.clone().oneshot(json_request("POST", "/saved/panel/api/restricted-owners", &owner, &token, json!({
+            "username":"limited", "loginSlug":"limited-login", "password":"limited account password"
+        }))).await.unwrap();
+        assert_eq!(added.status(), StatusCode::CREATED);
+        let id = response_json(added).await["obj"]["id"].as_i64().unwrap();
+        let delegated = app.clone().oneshot(json_request("POST", "/saved/restricted/api/login/limited-login", "", "", json!({
+            "username":"limited", "password":"limited account password"
+        }))).await.unwrap();
+        assert_eq!(delegated.status(), StatusCode::OK);
+        let bearer = response_json(delegated).await["token"].as_str().unwrap().to_owned();
+        for (path, expected) in [
+            ("/saved/restricted/api/inbounds/add", StatusCode::FORBIDDEN),
+            ("/saved/panel/api/restricted-owners", StatusCode::UNAUTHORIZED),
+        ] {
+            let attempt = app.clone().oneshot(Request::builder().method("POST").uri(path)
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"username":"bad","loginSlug":"bad"}"#)).unwrap()).await.unwrap();
+            assert_eq!(attempt.status(), expected);
+        }
+        let deleted = app.clone().oneshot(json_request("DELETE", &format!("/saved/panel/api/restricted-owners/{id}"),
+            &owner, &token, Value::Null)).await.unwrap();
+        assert_eq!(deleted.status(), StatusCode::OK);
+        assert!(crate::preflight::compare_sqlite(&source_path, &staging.snapshot_path()).unwrap().is_empty());
+        let source_tables: i64 = db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name LIKE 'rust_restricted%'", [], |row| row.get(0)
+        ).unwrap();
+        assert_eq!(source_tables, 0);
+    }
+
+    fn session_cookie(headers: &HeaderMap) -> String {
+        headers[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_owned()
+    }
+
+    async fn response_json(response: Response) -> Value {
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap()
+    }
+
+    fn json_request(method: &str, path: &str, cookie: &str, csrf: &str, value: Value) -> Request<Body> {
+        Request::builder().method(method).uri(path)
+            .header(header::COOKIE, cookie).header("x-csrf-token", csrf)
+            .header(header::CONTENT_TYPE, "application/json").body(Body::from(value.to_string())).unwrap()
     }
 }
