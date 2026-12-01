@@ -99,6 +99,7 @@ fn build_router(database: &Path, dist: &Path, writable_snapshot: bool) -> Result
         .route(&route("panel/"), get(panel))
         .route(&route("panel/api"), any(unimplemented_api))
         .route(&route("panel/api/{*path}"), any(unimplemented_api))
+        .route(&route("panel/api/clients/list"), get(list_clients))
         .route(&route("panel/api/xray/"), post(read_xray_settings))
         .route(&route("panel/api/xray/getDefaultJsonConfig"), get(read_default_xray_settings))
         .route(&route("panel/api/xray/getOutboundsTraffic"), get(read_outbound_traffic))
@@ -254,6 +255,20 @@ async fn read_outbound_traffic(State(state): State<Preview>, headers: HeaderMap)
         crate::xray_settings::read_outbound_traffic(&db).map_err(internal)
     }).await.map_err(internal)??;
     response(&state, Json(success(traffic)), None)
+}
+
+async fn list_clients(State(state): State<Preview>, headers: HeaderMap) -> HttpResult<Response> {
+    if !logged_in(&state, &headers).await? {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let path = state.database.clone();
+    let clients = tokio::task::spawn_blocking(move || {
+        let now_ms = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).map_err(internal)?.as_millis())
+            .map_err(internal)?;
+        let mut db = open_database(&path).map_err(internal)?;
+        crate::clients::list(&mut db, now_ms).map_err(internal)
+    }).await.map_err(internal)??;
+    response(&state, Json(success(clients)), None)
 }
 
 async fn unimplemented_api(State(state): State<Preview>, headers: HeaderMap) -> HttpResult<StatusCode> {
@@ -567,6 +582,10 @@ mod tests {
         assert_eq!(logged_in.status(), 200);
         let owner_cookie = logged_in.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_owned();
         assert_ne!(initial_cookie, owner_cookie);
+        let denied = app.clone().oneshot(Request::builder()
+            .uri("/saved/base/panel/api/clients/list")
+            .header(header::COOKIE, &initial_cookie).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
         let request = |path| Request::builder().uri(path).header(header::COOKIE, &owner_cookie).body(Body::empty()).unwrap();
         assert_eq!(app.clone().oneshot(request("/saved/base/panel/")).await.unwrap().status(), 200);
         assert_eq!(app.clone().oneshot(request("/saved/base/panel/api/server/status")).await.unwrap().status(), 501);

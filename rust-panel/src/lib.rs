@@ -1,4 +1,5 @@
 pub mod aether;
+mod clients;
 pub mod migration;
 pub mod permissions;
 pub mod preflight;
