@@ -19,7 +19,7 @@ fn main() -> ExitCode {
         #[cfg(unix)]
         [command, xray, aether, state, work, database] if command == "run-xray-from-sqlite" => {
             runtime_config::from_sqlite(Path::new(database)).and_then(|config|
-                supervise_xray(xray.as_ref(), aether.as_ref(), state.as_ref(), work.as_ref(), config))
+                supervise_xray(xray.as_ref(), aether.as_ref(), state.as_ref(), work.as_ref(), config, Some(Path::new(database).to_path_buf())))
         }
         #[cfg(target_os = "linux")]
         [command, database, xray, config, destination] if command == "stage-upgrade" => {
@@ -125,7 +125,7 @@ fn run_xray(
         return Err("The input configuration must be outside the generated runtime config path".into());
     }
     let config = serde_json::from_reader(fs::File::open(input)?)?;
-    supervise_xray(xray_binary, aether_binary, aether_state, runtime_dir, config)
+    supervise_xray(xray_binary, aether_binary, aether_state, runtime_dir, config, None)
 }
 
 #[cfg(unix)]
@@ -135,21 +135,32 @@ fn supervise_xray(
     aether_state: &Path,
     runtime_dir: &Path,
     config: serde_json::Value,
+    database: Option<std::path::PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use std::time::Duration;
+    use std::{os::unix::fs::OpenOptionsExt, time::Duration};
     use tokio::signal::unix::{signal, SignalKind};
 
     let xray_binary = xray_binary.to_path_buf();
     let aether_binary = aether_binary.to_path_buf();
     let aether_state = aether_state.to_path_buf();
-    let runtime_dir = runtime_dir.to_path_buf();
+    let runtime_dir = runtime_dir.canonicalize()?;
+    let lock_file = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .mode(0o600).custom_flags(nix::libc::O_NOFOLLOW).open(runtime_dir.join(".supervisor.lock"))?;
+    let _supervisor = nix::fcntl::Flock::lock(lock_file, nix::fcntl::FlockArg::LockExclusiveNonblock)
+        .map_err(|(_, error)| std::io::Error::from_raw_os_error(error as i32))?;
+    let database = database.map(|path| path.canonicalize()).transpose()?;
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         let mut term = signal(SignalKind::terminate())?;
         let mut interrupt = signal(SignalKind::interrupt())?;
-        let mut startup = tokio::task::spawn_blocking(move || xray::Runtime::start(
+        let mut hangup = signal(SignalKind::hangup())?;
+        let xray_binary_for_reload = xray_binary.clone();
+        let start = move |config| xray::Runtime::start(
             &xray_binary, &aether_binary, &aether_state, &runtime_dir,
             "live", config, Duration::from_secs(30),
-        ));
+        );
+        let initial = config.clone();
+        let launch = start.clone();
+        let mut startup = tokio::task::spawn_blocking(move || launch(initial));
 
         let mut runtime = tokio::select! {
             result = &mut startup => result??,
@@ -157,12 +168,60 @@ fn supervise_xray(
             _ = interrupt.recv() => { drop(startup.await?); return Ok(()); },
         };
         println!("Xray started with {} blocked Aether route(s)", runtime.unavailable_tags().len());
+        let mut current = config;
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         loop {
             tokio::select! {
                 _ = term.recv() => return Ok(()),
                 _ = interrupt.recv() => return Ok(()),
                 _ = interval.tick() => runtime.check_health()?,
+                _ = hangup.recv() => {
+                    let Some(database) = database.clone() else { continue; };
+                    let candidate = tokio::task::spawn_blocking(move || {
+                        runtime_config::from_sqlite(&database).map_err(|_| ())
+                    }).await?;
+                    let Ok(candidate) = candidate else {
+                        eprintln!("Reload rejected while reading SQLite; previous configuration retained");
+                        continue;
+                    };
+                    if candidate == current {
+                        continue;
+                    }
+                    let checker = xray_binary_for_reload.clone();
+                    let copy = candidate.clone();
+                    if tokio::task::spawn_blocking(move || {
+                        let scratch = tempfile::tempdir()?;
+                        xray::check(&checker, scratch.path(), "live", copy)
+                    }).await?.is_err() {
+                        eprintln!("Reload rejected by Xray validation; previous configuration retained");
+                        continue;
+                    }
+                    let previous_unavailable = runtime.unavailable_tags().clone();
+                    let launch = start.clone();
+                    let backup = current.clone();
+                    let chosen = candidate.clone();
+                    let (next, applied) = tokio::task::spawn_blocking(move || {
+                        drop(runtime);
+                        if let Ok(next) = launch(chosen) {
+                            if next.unavailable_tags().is_subset(&previous_unavailable) {
+                                return Ok((next, true));
+                            }
+                            drop(next);
+                        }
+                        let restored = launch(backup)?;
+                        if !restored.unavailable_tags().is_subset(&previous_unavailable) {
+                            return Err(std::io::Error::other("Xray rollback failed to restore the previous routes"));
+                        }
+                        Ok((restored, false))
+                    }).await??;
+                    runtime = next;
+                    if applied {
+                        current = candidate;
+                        println!("Reload applied from SQLite");
+                    } else {
+                        eprintln!("Reload failed while starting Xray; previous configuration restored");
+                    }
+                },
             }
         }
     })

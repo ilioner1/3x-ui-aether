@@ -1,6 +1,7 @@
 import json
 import pathlib
 import socket
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -24,6 +25,17 @@ def wait_ready(process, port):
         except OSError:
             time.sleep(0.1)
     raise RuntimeError("Xray did not open its SOCKS inbound")
+
+
+def wait_log(process, log, message):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if message in log.read_text(encoding="utf-8"):
+            return
+        if process.poll() is not None:
+            raise RuntimeError(f"Supervisor exited before reporting {message}")
+        time.sleep(0.1)
+    raise RuntimeError(f"Supervisor did not report {message}: {log.read_text(encoding='utf-8')}")
 
 
 def main():
@@ -173,7 +185,10 @@ with socket.socket() as listener:
         assert generated["inbounds"][1]["tag"] == "legacy-vless"
         assert generated["routing"]["rules"] == [template["routing"]["rules"][0]]
         args = [panel, "run-xray-from-sqlite", xray, aether, path / "aether-state", work, from_db / "x-ui.db"]
-        with subprocess.Popen(args) as runtime:
+        log = path / "supervisor.log"
+        with log.open("w", encoding="utf-8") as writer, subprocess.Popen(
+            args, stdout=writer, stderr=subprocess.STDOUT,
+        ) as runtime:
             try:
                 with wait_ready(runtime, port) as sock:
                     sock.settimeout(4)
@@ -197,6 +212,26 @@ with socket.socket() as listener:
                 ]
                 assert prepared["outbounds"][1]["tag"] == "masque-psiphon"
                 assert prepared["outbounds"][1]["protocol"] == "socks"
+                with socket.socket() as occupied:
+                    occupied.bind(("127.0.0.1", 0))
+                    occupied.listen()
+                    unavailable = occupied.getsockname()[1]
+                    with sqlite3.connect(from_db / "x-ui.db") as db:
+                        db.execute("UPDATE inbounds SET port=? WHERE id=9", (unavailable,))
+                    runtime.send_signal(signal.SIGHUP)
+                    wait_log(runtime, log, "previous configuration restored")
+                    with wait_ready(runtime, port):
+                        pass
+                restored = json.loads((work / "config.json").read_text(encoding="utf-8"))
+                assert restored["inbounds"][0]["port"] == port
+                assert restored["routing"] == prepared["routing"]
+                next_port = available_port()
+                with sqlite3.connect(from_db / "x-ui.db") as db:
+                    db.execute("UPDATE inbounds SET port=? WHERE id=9", (next_port,))
+                runtime.send_signal(signal.SIGHUP)
+                wait_log(runtime, log, "Reload applied from SQLite")
+                with wait_ready(runtime, next_port):
+                    pass
             finally:
                 runtime.terminate()
                 try:
