@@ -13,6 +13,9 @@ jobs:
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - run: rustc --version
       - run: cargo build --release --manifest-path aether-socks-bond/rust-client/Cargo.toml
       - run: python3 -m pip install -r aether-socks-bond/requirements.txt
@@ -24,6 +27,40 @@ jobs:
             --python-core aether-socks-bond/bond.py \
             --rust-core aether-socks-bond/rust-client/target/release/aether-bond-rust \
             --paths 500 | tee bond-rust-benchmark.json
+      - name: Verify the in-place systemd update and rollback
+        shell: bash
+        run: |
+          cd aether-socks-bond
+          fixture=$(mktemp -d)
+          absolute_core="$(realpath rust-client/target/release/aether-bond-rust)"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
+            -addext 'subjectAltName=DNS:localhost' \
+            -out "$fixture/cert.pem" -keyout "$fixture/key.pem"
+          openssl rand -hex 32 > "$fixture/token"
+          printf '#!%s\n' "$(command -v python3)" > "$fixture/aether"
+          cat test_warp_core_fixture.py >> "$fixture/aether"
+          chmod 755 "$fixture/aether"
+          printf '162.159.199.230\n2606:4700:103::1\n' > "$fixture/peers.txt"
+          sudo env BOND_TOKEN_FILE="$fixture/token" bash install-service.sh gateway "$fixture/cert.pem" "$fixture/key.pem"
+          sudo env BOND_TOKEN_FILE="$fixture/token" XUI_AETHER_BINARY="$fixture/aether" BOND_INSTANCE=babat \
+            bash install-service.sh client-masque wss://localhost/bond "$fixture/cert.pem" "$fixture/peers.txt"
+          sudo python3 - "$absolute_core" <<'PY'
+          from pathlib import Path
+          import runpy
+          import sys
+
+          updater = runpy.run_path("rust-client/update-rust-client.py")
+          main = updater["main"]
+          binary = Path(sys.argv[1])
+          main.__globals__["fetch_binary"] = lambda _: binary
+          sys.argv = ["update-rust-client.py"]
+          main()
+          main()
+          sys.argv.append("--rollback")
+          main()
+          PY
+          test -z "$(sudo systemctl show aether-bond-client-babat.service -p ExecStart --value | grep 'aether-bond-rust')"
+          systemctl is-active --quiet aether-bond-client-babat.service
       - uses: actions/upload-artifact@v4
         with:
           name: bond-rust-linux-amd64
@@ -31,3 +68,32 @@ jobs:
             aether-socks-bond/rust-client/target/release/aether-bond-rust
             aether-socks-bond/rust-client/Cargo.lock
             bond-rust-benchmark.json
+
+  publish-client:
+    if: github.repository == 'ilioner1/3x-ui-aether'
+    needs: compare
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: bond-rust-linux-amd64
+          path: output
+      - name: Publish the tested Linux client
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          tag=bond-rust-client-v0.1.0
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "This version already has published assets."
+            exit 0
+          fi
+          binary=$(find output -type f -name aether-bond-rust -print -quit)
+          install -m 755 "$binary" aether-bond-rust-linux-amd64
+          sha256sum aether-bond-rust-linux-amd64 > aether-bond-rust-linux-amd64.sha256
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Aether Bond Rust client 0.1.0 (Linux amd64)" --latest=false \
+            --notes "Experimental in-place Rust client for the Iran-side MASQUE Bond service. Compatible with the existing Python gateway." \
+            aether-bond-rust-linux-amd64 aether-bond-rust-linux-amd64.sha256
