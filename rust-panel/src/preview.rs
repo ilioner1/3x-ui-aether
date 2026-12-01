@@ -101,6 +101,7 @@ fn build_router(database: &Path, dist: &Path, writable_snapshot: bool) -> Result
         .route(&route("panel/api/{*path}"), any(unimplemented_api))
         .route(&route("panel/api/xray/"), post(read_xray_settings))
         .route(&route("panel/api/xray/getDefaultJsonConfig"), get(read_default_xray_settings))
+        .route(&route("panel/api/xray/getOutboundsTraffic"), get(read_outbound_traffic))
         .route(&route("panel/{*path}"), get(panel))
         .nest_service(&route("assets"), ServeDir::new(dist.join("assets")))
         .nest_service(&route("icons"), ServeDir::new(dist.join("icons")));
@@ -241,6 +242,18 @@ async fn read_default_xray_settings(State(state): State<Preview>, headers: Heade
     }
     let template = crate::xray_settings::default_template().map_err(internal)?;
     response(&state, Json(success(template)), None)
+}
+
+async fn read_outbound_traffic(State(state): State<Preview>, headers: HeaderMap) -> HttpResult<Response> {
+    if !logged_in(&state, &headers).await? {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let path = state.database.clone();
+    let traffic = tokio::task::spawn_blocking(move || {
+        let db = open_database(&path).map_err(internal)?;
+        crate::xray_settings::read_outbound_traffic(&db).map_err(internal)
+    }).await.map_err(internal)??;
+    response(&state, Json(success(traffic)), None)
 }
 
 async fn unimplemented_api(State(state): State<Preview>, headers: HeaderMap) -> HttpResult<StatusCode> {
@@ -579,7 +592,9 @@ mod tests {
             std::fs::write(temp.path().join(page), "<html><head></head><body></body></html>").unwrap();
         }
         db.execute_batch(
-            "CREATE TABLE inbounds (id INTEGER, tag TEXT, protocol TEXT, settings TEXT);"
+            "CREATE TABLE inbounds (id INTEGER, tag TEXT, protocol TEXT, settings TEXT);
+             CREATE TABLE outbound_traffics (id INTEGER, tag TEXT, up INTEGER, down INTEGER, total INTEGER);
+             INSERT INTO outbound_traffics VALUES (3, 'saved', 9007199254740993, 60, 75);"
         ).unwrap();
         db.execute(
             "INSERT INTO inbounds VALUES (9, 'local-vless', 'vless', ?1)",
@@ -627,6 +642,13 @@ mod tests {
             "GET", "/saved/panel/api/xray/getDefaultJsonConfig", &owner, &token, Value::Null,
         )).await.unwrap();
         assert!(response_json(defaults).await["obj"]["outbounds"].is_array());
+        let traffic_path = "/saved/panel/api/xray/getOutboundsTraffic";
+        let denied = app.clone().oneshot(json_request("GET", traffic_path, &guest, "", Value::Null)).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        let traffic = app.clone().oneshot(json_request("GET", traffic_path, &owner, "", Value::Null)).await.unwrap();
+        assert_eq!(response_json(traffic).await["obj"], json!([
+            {"id": 3, "tag": "saved", "up": 9007199254740993_i64, "down": 60, "total": 75}
+        ]));
 
         let added = app.clone().oneshot(json_request("POST", "/saved/panel/api/restricted-owners", &owner, &token, json!({
             "username":"limited", "loginSlug":"limited-login", "password":"limited account password"

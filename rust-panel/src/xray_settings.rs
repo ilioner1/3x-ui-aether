@@ -85,3 +85,28 @@ pub(crate) fn read_settings(db: &mut Connection) -> Result<SettingsResponse, Box
     let inbound_tags = (!inbound_tags.is_empty()).then_some(inbound_tags);
     Ok(SettingsResponse { xray_setting, inbound_tags, client_reverse_tags, outbound_test_url })
 }
+
+#[derive(Serialize)]
+pub(crate) struct OutboundTraffic {
+    id: i64,
+    tag: String,
+    up: i64,
+    down: i64,
+    total: i64,
+}
+
+pub(crate) fn read_outbound_traffic(db: &Connection) -> rusqlite::Result<Option<Vec<OutboundTraffic>>> {
+    let mut query = db.prepare(
+        "SELECT id, COALESCE(tag, ''), COALESCE(up, 0), COALESCE(down, 0), COALESCE(total, 0)
+         FROM outbound_traffics ORDER BY id",
+    )?;
+    let rows = query.query_map([], |row| Ok(OutboundTraffic {
+        id: row.get(0)?,
+        tag: row.get(1)?,
+        up: row.get(2)?,
+        down: row.get(3)?,
+        total: row.get(4)?,
+    }))?;
+    let traffic = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok((!traffic.is_empty()).then_some(traffic))
+}
