@@ -198,6 +198,44 @@ def subscription_at(origin):
     return body
 
 
+def check_restricted_owner(rust, candidate, frontend, log):
+    command = [rust, "create-restricted-owner", candidate, "delegated-office", "office-owner"]
+    created = subprocess.run(command, check=True, capture_output=True, timeout=30)
+    account = json.loads(created.stdout)
+    assert account["id"] > 0 and account["loginSlug"] == "delegated-office"
+    assert account["username"] == "office-owner" and len(account["password"]) == 32
+    duplicate = subprocess.run(command, capture_output=True, timeout=30)
+    assert duplicate.returncode != 0 and not duplicate.stdout
+
+    with process([rust, "serve-migration-preview", candidate, frontend], log) as child:
+        origin = rust_origin(child, log)
+        base = origin + BASE
+        api = base + "restricted/api/"
+        adapter = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        credentials = {key: account[key] for key in ("username", "password")}
+        login = urllib.request.Request(
+            api + "login/" + account["loginSlug"],
+            data=json.dumps(credentials).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with adapter.open(login, timeout=10) as response:
+            token = json.load(response)["token"]
+            assert response.headers["Cache-Control"] == "no-store"
+        headers = {"Authorization": f"Bearer {token}"}
+        with adapter.open(urllib.request.Request(api + "admins", headers=headers), timeout=5) as response:
+            assert isinstance(json.load(response), list)
+        for endpoint, status in (
+            (api + "outbounds", 403),
+            (base + "panel/api/xray/getDefaultJsonConfig", 401),
+        ):
+            try:
+                adapter.open(urllib.request.Request(endpoint, headers=headers), timeout=5)
+            except urllib.error.HTTPError as error:
+                assert error.code == status, (endpoint, error.code)
+            else:
+                raise AssertionError(f"Restricted owner accessed {endpoint}")
+
+
 def test_upgrade(rust, legacy, frontend, template):
     with tempfile.TemporaryDirectory(prefix="xui-upgrade-") as directory:
         root = Path(directory)
@@ -237,6 +275,7 @@ def test_upgrade(rust, legacy, frontend, template):
             verify_candidate(browser, base, outbound, routing)
             rust_export = exported_client(browser, base)
         run(rust, "compare-sqlite", source, candidate)
+        check_restricted_owner(rust, candidate, frontend, log)
 
         with process([legacy], root / "legacy-after.log", env=environment, cwd=root) as child:
             browser, base = sign_in(legacy_origin, child)

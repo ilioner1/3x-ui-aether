@@ -51,6 +51,9 @@ fn main() -> ExitCode {
                 Path::new(database), Path::new(xray), Path::new(destination),
             ).map(|()| println!("Verified database and generated Xray configuration saved."))
         }
+        [command, staged_database, slug, username] if command == "create-restricted-owner" => {
+            create_restricted_owner(Path::new(staged_database), slug, username)
+        }
         [command, source, destination] if command == "stage-sqlite" => {
             migration::stage_sqlite(Path::new(source), Path::new(destination))
                 .map(|()| println!("Verified SQLite upgrade candidate saved."))
@@ -88,6 +91,7 @@ fn main() -> ExitCode {
             #[cfg(target_os = "linux")]
             eprintln!("       xui-rust-panel stage-upgrade-from-sqlite <database> <xray> <new-directory>");
             eprintln!("       xui-rust-panel stage-sqlite <source-database> <new-candidate>");
+            eprintln!("       xui-rust-panel create-restricted-owner <staged-database> <login-slug> <username>");
             eprintln!("       xui-rust-panel compare-sqlite <before-copy> <after-copy>");
             eprintln!("       xui-rust-panel serve-subscriptions-preview <database-copy> <share-host>");
             eprintln!("       xui-rust-panel serve-preview <database-copy> <built-ui>");
@@ -103,6 +107,34 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn create_restricted_owner(
+    database: &Path,
+    slug: &std::ffi::OsStr,
+    username: &std::ffi::OsStr,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::{io, time::Duration};
+    use xui_rust_panel::{permissions::Role, restricted_owner::{self, AccountChange}};
+
+    let slug = slug.to_str().ok_or("Login slug must be UTF-8")?;
+    let username = username.to_str().ok_or("Username must be UTF-8")?;
+    let mut db = rusqlite::Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.busy_timeout(Duration::from_secs(2))?;
+
+    // The account table is created during staging. Never initialize it in the source DB here.
+    let mut secret = [0; 24];
+    getrandom::fill(&mut secret).map_err(|error| io::Error::other(error.to_string()))?;
+    let password = data_encoding::BASE64URL_NOPAD.encode(&secret);
+    let account_id = restricted_owner::save(&mut db, Role::Owner, None, AccountChange {
+        login_slug: slug,
+        username,
+        password: Some(&password),
+    })?;
+    println!("{}", serde_json::json!({
+        "id": account_id, "loginSlug": slug, "username": username, "password": password
+    }));
+    Ok(())
 }
 
 fn serve_migration_preview(database: &Path, dist: &Path, xray: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
