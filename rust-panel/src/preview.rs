@@ -133,6 +133,9 @@ fn build_router(
     let app = if writable_snapshot && xray_binary.is_some() {
         app.route(&route("panel/api/xray/update"), post(update_xray_settings)
             .layer(DefaultBodyLimit::max(2 * 1024 * 1024)))
+            .route(&route("panel/api/clients/add"), post(create_client))
+            .route(&route("panel/api/clients/update"), post(edit_client_query))
+            .route(&route("panel/api/clients/update/{email}"), post(edit_client_path))
     } else {
         app
     };
@@ -353,6 +356,50 @@ async fn list_clients(State(state): State<Preview>, headers: HeaderMap) -> HttpR
         crate::clients::list(&mut db, now_ms).map_err(internal)
     }).await.map_err(internal)??;
     response(&state, Json(success(clients)), None)
+}
+
+async fn create_client(
+    State(state): State<Preview>, headers: HeaderMap, Json(input): Json<crate::client_write::CreateClient>,
+) -> HttpResult<impl IntoResponse> {
+    require_owner(&state, &headers, true).await?;
+    let binary = state.xray_binary.clone().ok_or(StatusCode::NOT_IMPLEMENTED)?;
+    snapshot_db(state, true, move |db| crate::client_write::create(db, &binary, input, unix_time_millis()?)).await?;
+    Ok(Json(success(Value::Null)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClientEditQuery {
+    #[serde(default)]
+    email: String,
+    inbound_ids: Option<String>,
+}
+
+async fn edit_client_query(
+    State(state): State<Preview>, headers: HeaderMap, Query(query): Query<ClientEditQuery>,
+    Json(input): Json<crate::client_write::EditClient>,
+) -> HttpResult<Json<Value>> {
+    edit_client(state, headers, query, input).await
+}
+
+async fn edit_client_path(
+    State(state): State<Preview>, headers: HeaderMap, RoutePath(email): RoutePath<String>,
+    Query(mut query): Query<ClientEditQuery>, Json(input): Json<crate::client_write::EditClient>,
+) -> HttpResult<Json<Value>> {
+    query.email = email;
+    edit_client(state, headers, query, input).await
+}
+
+async fn edit_client(
+    state: Preview, headers: HeaderMap, query: ClientEditQuery, input: crate::client_write::EditClient,
+) -> HttpResult<Json<Value>> {
+    require_owner(&state, &headers, true).await?;
+    if query.inbound_ids.is_some_and(|ids| !ids.trim().is_empty()) {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let binary = state.xray_binary.clone().ok_or(StatusCode::NOT_IMPLEMENTED)?;
+    snapshot_db(state, true, move |db| crate::client_write::edit(db, &binary, &query.email, input, unix_time_millis()?)).await?;
+    Ok(Json(success(Value::Null)))
 }
 
 fn unix_time_millis() -> HttpResult<i64> {

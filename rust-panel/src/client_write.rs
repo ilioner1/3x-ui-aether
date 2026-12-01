@@ -1,0 +1,265 @@
+use std::{collections::BTreeSet, path::Path};
+
+use axum::http::StatusCode;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+type Result<T> = std::result::Result<T, StatusCode>;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct CreateClient {
+    client: NewClient,
+    inbound_ids: Vec<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NewClient {
+    email: String,
+    #[serde(default)] sub_id: String,
+    #[serde(default)] id: String,
+    #[serde(default)] password: String,
+    #[serde(default)] auth: String,
+    #[serde(default)] comment: String,
+    #[serde(default = "enabled")] enable: bool,
+    #[serde(default)] total_gb: i64,
+    #[serde(default)] expiry_time: i64,
+}
+
+fn enabled() -> bool { true }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct EditClient {
+    email: Option<String>,
+    comment: Option<String>,
+    tg_id: Option<i64>,
+    enable: Option<bool>,
+}
+
+fn invalid<T>(_: T) -> StatusCode { StatusCode::UNPROCESSABLE_ENTITY }
+fn internal<T>(_: T) -> StatusCode { StatusCode::INTERNAL_SERVER_ERROR }
+
+fn check_config(db: &Connection, binary: &Path) -> Result<()> {
+    let candidate = crate::runtime_config::render_now(db).map_err(invalid)?;
+    let dir = tempfile::tempdir().map_err(internal)?;
+    crate::xray::check(binary, dir.path(), "live", candidate).map_err(invalid)
+}
+
+fn valid_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 256 && !matches!(key, "." | "..")
+        && !key.chars().any(|c| c == '/' || c == '\\' || c.is_whitespace() || c.is_control())
+}
+
+fn uuid() -> Result<String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(internal)?;
+    bytes[6] = (bytes[6] & 15) | 64;
+    bytes[8] = (bytes[8] & 63) | 128;
+    let hex = data_encoding::HEXLOWER.encode(&bytes);
+    Ok(format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]))
+}
+
+fn existing_id(db: &Connection, email: &str) -> Result<Option<i64>> {
+    db.query_row("SELECT id FROM clients WHERE email=?1 ORDER BY id LIMIT 1", [email],
+        |row| row.get(0)).optional().map_err(internal)
+}
+
+pub(crate) fn create(db: &mut Connection, binary: &Path, input: CreateClient, now_ms: i64) -> Result<()> {
+    let mut client = input.client;
+    if !valid_key(&client.email) || (!client.sub_id.is_empty() && !valid_key(&client.sub_id))
+        || client.total_gb < 0 || client.comment.len() > 4096
+    {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let inbounds: BTreeSet<_> = input.inbound_ids.into_iter().collect();
+    let first = *inbounds.first().filter(|_| inbounds.len() <= 500).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(internal)?;
+    if client.sub_id.is_empty() { client.sub_id = uuid()?; }
+    let used: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM clients WHERE lower(email)=lower(?1) OR sub_id=?2)
+             OR EXISTS(SELECT 1 FROM client_traffics WHERE lower(email)=lower(?1))",
+        (&client.email, &client.sub_id), |row| row.get(0),
+    ).map_err(internal)?;
+    if used { return Err(StatusCode::CONFLICT); }
+
+    let mut changes = Vec::new();
+    for inbound in &inbounds {
+        let row: Option<(String, String)> = tx.query_row(
+            "SELECT protocol, COALESCE(settings, '') FROM inbounds
+             WHERE id=?1 AND node_id IS NULL AND enable=1",
+            [inbound], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(internal)?;
+        let Some((protocol, settings)) = row else { return Err(StatusCode::UNPROCESSABLE_ENTITY); };
+        let mut settings: Value = if settings.is_empty() { json!({}) } else {
+            serde_json::from_str(&settings).map_err(invalid)?
+        };
+        let object = settings.as_object_mut().ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+        let peers = object.entry("clients").or_insert_with(|| json!([]));
+        let peers = peers.as_array_mut().ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+        if peers.iter().any(|peer| peer["email"].as_str().is_some_and(|email| email.eq_ignore_ascii_case(&client.email))) {
+            return Err(StatusCode::CONFLICT);
+        }
+        let mut entry = json!({
+            "email": client.email, "subId": client.sub_id, "totalGB": client.total_gb,
+            "expiryTime": client.expiry_time, "enable": client.enable, "comment": client.comment,
+            "created_at":now_ms, "updated_at":now_ms,
+        });
+        let (key, secret) = match protocol.as_str() {
+            "vless" | "vmess" => {
+                if client.id.is_empty() { client.id = uuid()?; }
+                ("id", &client.id)
+            }
+            "trojan" | "masque" => {
+                if client.password.is_empty() { client.password = uuid()?.replace('-', ""); }
+                ("password", &client.password)
+            }
+            "hysteria" => {
+                if client.auth.is_empty() { client.auth = uuid()?.replace('-', ""); }
+                ("auth", &client.auth)
+            }
+            _ => return Err(StatusCode::UNPROCESSABLE_ENTITY),
+        };
+        if peers.iter().any(|peer| peer[key].as_str() == Some(secret.as_str())) {
+            return Err(StatusCode::CONFLICT);
+        }
+        entry[key] = secret.clone().into();
+        peers.push(entry);
+        changes.push((*inbound, settings.to_string()));
+    }
+    tx.execute(
+        "INSERT INTO clients (email,sub_id,uuid,password,auth,comment,enable,total_gb,expiry_time,created_at,updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)",
+        params![client.email,client.sub_id,client.id,client.password,client.auth,client.comment,
+            client.enable,client.total_gb,client.expiry_time,now_ms],
+    ).map_err(internal)?;
+    let id = tx.last_insert_rowid();
+    for (inbound, settings) in changes {
+        tx.execute("INSERT INTO client_inbounds (client_id,inbound_id,flow_override,created_at)
+                    VALUES (?1,?2,'',?3)", params![id,inbound,now_ms]).map_err(internal)?;
+        tx.execute("UPDATE inbounds SET settings=?2 WHERE id=?1", (inbound, settings)).map_err(internal)?;
+    }
+    tx.execute(
+        "INSERT INTO client_traffics (inbound_id,email,enable,up,down,expiry_time,total)
+         VALUES (?1,?2,?3,0,0,?4,?5)",
+        params![first,client.email,client.enable,client.expiry_time,client.total_gb],
+    ).map_err(internal)?;
+    check_config(&tx, binary)?;
+    tx.commit().map_err(internal)
+}
+
+pub(crate) fn edit(db: &mut Connection, binary: &Path, email: &str, input: EditClient, now_ms: i64) -> Result<()> {
+    if input.email.as_deref().is_some_and(|new| new != email)
+        || input.comment.as_deref().is_some_and(|comment| comment.len() > 4096)
+        || input.tg_id.is_some_and(|id| id < 0)
+        || (input.comment.is_none() && input.tg_id.is_none() && input.enable.is_none())
+    {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(internal)?;
+    let id = existing_id(&tx, email)?.ok_or(StatusCode::NOT_FOUND)?;
+    let changes = {
+        let mut query = tx.prepare(
+            "SELECT i.id, COALESCE(i.settings,'') FROM client_inbounds AS ci
+             JOIN inbounds AS i ON i.id=ci.inbound_id WHERE ci.client_id=?1",
+        ).map_err(internal)?;
+        let rows = query.query_map([id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+            .map_err(internal)?;
+        let mut writes = Vec::new();
+        for row in rows {
+            let (id, raw) = row.map_err(internal)?;
+            if raw.is_empty() { continue; }
+            let mut value: Value = serde_json::from_str(&raw).map_err(invalid)?;
+            let Some(clients) = value.get_mut("clients").and_then(Value::as_array_mut) else { continue; };
+            let mut changed = false;
+            for peer in clients {
+                if peer["email"].as_str() == Some(email) {
+                    if let Some(comment) = &input.comment { peer["comment"] = comment.clone().into(); }
+                    if let Some(tg_id) = input.tg_id { peer["tgId"] = tg_id.into(); }
+                    if let Some(enable) = input.enable { peer["enable"] = enable.into(); }
+                    peer["updated_at"] = now_ms.into();
+                    changed = true;
+                }
+            }
+            if changed { writes.push((id, value.to_string())); }
+        }
+        writes
+    };
+    tx.execute("UPDATE clients SET comment=COALESCE(?2,comment), tg_id=COALESCE(?3,tg_id),
+                enable=COALESCE(?4,enable), updated_at=?5 WHERE id=?1",
+        params![id,input.comment,input.tg_id,input.enable,now_ms]).map_err(internal)?;
+    if let Some(enable) = input.enable {
+        tx.execute("UPDATE client_traffics SET enable=?2 WHERE email=?1", (email,enable)).map_err(internal)?;
+    }
+    for change in changes {
+        tx.execute("UPDATE inbounds SET settings=?2 WHERE id=?1", change).map_err(internal)?;
+    }
+    check_config(&tx, binary)?;
+    tx.commit().map_err(internal)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    use super::*;
+
+    #[test]
+    fn creates_and_edits_multi_inbound_client_and_rolls_back_rejected_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("xray");
+        fs::write(&binary, r#"#!/bin/sh
+test "$1" = run && test "$2" = -test && test "$3" = -c || exit 1
+if grep -q rejected "$4"; then exit 13; fi
+"#).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE settings (id INTEGER PRIMARY KEY, key TEXT, value TEXT);
+             INSERT INTO settings VALUES (1,'xrayTemplateConfig','{}');
+             CREATE TABLE inbounds (id INTEGER, listen TEXT, port INTEGER, protocol TEXT, tag TEXT,
+                 settings TEXT, stream_settings TEXT, sniffing TEXT, disable_flow INTEGER,
+                 enable INTEGER, node_id INTEGER);
+             INSERT INTO inbounds (id,port,protocol,tag,settings,enable) VALUES
+                 (1,10443,'vless','one','{}',1),(2,10444,'vless','two','{}',1);
+             CREATE TABLE clients (id INTEGER PRIMARY KEY, email TEXT, sub_id TEXT,
+                 uuid TEXT, password TEXT, auth TEXT, reverse TEXT, comment TEXT,
+                 enable INTEGER, total_gb INTEGER, expiry_time INTEGER, created_at INTEGER,
+                 updated_at INTEGER, tg_id INTEGER);
+             CREATE TABLE client_inbounds (client_id INTEGER,inbound_id INTEGER,flow_override TEXT,created_at INTEGER);
+             CREATE TABLE client_traffics (inbound_id INTEGER,email TEXT,enable INTEGER,up INTEGER,down INTEGER,
+                 expiry_time INTEGER,total INTEGER);
+             CREATE TABLE client_global_traffics (email TEXT,updated_at INTEGER,up INTEGER,down INTEGER);
+             CREATE TABLE outbound_subscriptions (enabled INTEGER);
+             CREATE TABLE delegated_clients (client_id INTEGER);
+             CREATE TABLE inbound_fallbacks (id INTEGER);
+             CREATE TABLE nodes (id INTEGER);"
+        ).unwrap();
+        let request = |email| serde_json::from_value(json!({
+            "client":{"email":email,"totalGB":4294967296_i64},"inboundIds":[1,2,2]
+        })).unwrap();
+        assert_eq!(create(&mut db, &binary, request("rejected"), 1000), Err(StatusCode::UNPROCESSABLE_ENTITY));
+        for table in ["clients", "client_inbounds", "client_traffics"] {
+            let count: i64 = db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0)).unwrap();
+            assert_eq!(count, 0);
+        }
+        let stored: String = db.query_row("SELECT settings FROM inbounds WHERE id=1", [], |row| row.get(0)).unwrap();
+        assert_eq!(stored, "{}");
+        create(&mut db, &binary, request("existing"), 1000).unwrap();
+        let identity = |db: &Connection| db.query_row("SELECT uuid,sub_id FROM clients",
+            [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).unwrap();
+        let original = identity(&db);
+        assert_ne!(original.0, original.1);
+        let config = crate::runtime_config::render_now(&db).unwrap();
+        assert_eq!(config["inbounds"][0]["settings"]["clients"][0]["id"], original.0);
+        assert_eq!(config["inbounds"][1]["settings"]["clients"][0]["id"], original.0);
+        let patch = serde_json::from_value(json!({"comment":"staff","tgId":25,"enable":false})).unwrap();
+        edit(&mut db, &binary, "existing", patch, 2000).unwrap();
+        assert_eq!(identity(&db), original);
+        let config = crate::runtime_config::render_now(&db).unwrap();
+        assert_eq!(config["inbounds"][0]["settings"]["clients"], json!([]));
+        assert_eq!(config["inbounds"][1]["settings"]["clients"], json!([]));
+    }
+}
