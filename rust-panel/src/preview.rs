@@ -138,6 +138,8 @@ fn build_router(
             .route(&route("panel/api/clients/update/{email}"), post(edit_client_path))
             .route(&route("panel/api/clients/del"), post(delete_client_query))
             .route(&route("panel/api/clients/del/{email}"), post(delete_client_path))
+            .route(&route("panel/api/clients/{email}/attach"), post(attach_client))
+            .route(&route("panel/api/clients/{email}/detach"), post(detach_client))
     } else {
         app
     };
@@ -436,6 +438,31 @@ async fn delete_client(
     let binary = state.xray_binary.clone().ok_or(StatusCode::NOT_IMPLEMENTED)?;
     snapshot_db(state, true, move |db| {
         crate::client_write::delete(db, &binary, &query.email, query.keep_traffic.as_deref() == Some("1"))
+    }).await?;
+    Ok(Json(success(Value::Null)))
+}
+
+async fn attach_client(
+    State(state): State<Preview>, headers: HeaderMap, RoutePath(email): RoutePath<String>,
+    Json(input): Json<crate::client_write::InboundSelection>,
+) -> HttpResult<Json<Value>> {
+    change_client_inbounds(state, headers, email, input, true).await
+}
+
+async fn detach_client(
+    State(state): State<Preview>, headers: HeaderMap, RoutePath(email): RoutePath<String>,
+    Json(input): Json<crate::client_write::InboundSelection>,
+) -> HttpResult<Json<Value>> {
+    change_client_inbounds(state, headers, email, input, false).await
+}
+
+async fn change_client_inbounds(
+    state: Preview, headers: HeaderMap, email: String, input: crate::client_write::InboundSelection, attach: bool,
+) -> HttpResult<Json<Value>> {
+    require_owner(&state, &headers, true).await?;
+    let binary = state.xray_binary.clone().ok_or(StatusCode::NOT_IMPLEMENTED)?;
+    snapshot_db(state, true, move |db| {
+        crate::client_write::set_inbounds(db, &binary, &email, input, attach, unix_time_millis()?)
     }).await?;
     Ok(Json(success(Value::Null)))
 }

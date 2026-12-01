@@ -312,6 +312,100 @@ pub(crate) fn delete(db: &mut Connection, binary: &Path, email: &str, keep_traff
     tx.commit().map_err(internal)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct InboundSelection {
+    inbound_ids: Vec<i64>,
+}
+
+pub(crate) fn set_inbounds(
+    db: &mut Connection, binary: &Path, email: &str, selection: InboundSelection,
+    attach: bool, now_ms: i64,
+) -> Result<()> {
+    let ids: BTreeSet<_> = selection.inbound_ids.into_iter().collect();
+    if ids.len() > 500 || ids.iter().any(|id| *id <= 0) {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(internal)?;
+    let id = existing_id(&tx, email)?.ok_or(StatusCode::NOT_FOUND)?;
+    let data: String = tx.query_row(
+        "SELECT json_object('email', email, 'subId', COALESCE(sub_id,''),
+            'id', COALESCE(uuid,''), 'password', COALESCE(password,''), 'auth', COALESCE(auth,''),
+            'enable', CASE WHEN enable=1 THEN json('true') ELSE json('false') END,
+            'totalGB', COALESCE(total_gb,0), 'expiryTime', COALESCE(expiry_time,0),
+            'tgId', COALESCE(tg_id,0), 'comment', COALESCE(comment,''),
+            'created_at', COALESCE(created_at,0), 'updated_at', COALESCE(updated_at,0))
+         FROM clients WHERE id=?1", [id], |r| r.get(0),
+    ).map_err(internal)?;
+    let data: Value = serde_json::from_str(&data).map_err(internal)?;
+    let mut changed = false;
+    for inbound in ids {
+        let linked: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM client_inbounds WHERE client_id=?1 AND inbound_id=?2)",
+            (id, inbound), |r| r.get(0),
+        ).map_err(internal)?;
+        if linked == attach {
+            continue;
+        }
+        let row: Option<(String, String)> = tx.query_row(
+            "SELECT protocol, COALESCE(settings,'') FROM inbounds
+             WHERE id=?1 AND node_id IS NULL",
+            [inbound], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional().map_err(internal)?;
+        let Some((protocol, raw)) = row else { return Err(StatusCode::UNPROCESSABLE_ENTITY); };
+        let key = match protocol.as_str() {
+            "vless" | "vmess" => "id",
+            "trojan" | "masque" | "shadowsocks" => "password",
+            "hysteria" => "auth",
+            _ => return Err(StatusCode::UNPROCESSABLE_ENTITY),
+        };
+        let mut settings: Value = if raw.is_empty() { json!({}) } else {
+            serde_json::from_str(&raw).map_err(invalid)?
+        };
+        let peers = settings.as_object_mut().ok_or(StatusCode::UNPROCESSABLE_ENTITY)?
+            .entry("clients").or_insert_with(|| json!([]))
+            .as_array_mut().ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+
+        if attach {
+            let credential = data[key].as_str().filter(|value| !value.is_empty())
+                .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+            if peers.iter().any(|peer| {
+                peer[key].as_str() == Some(credential) ||
+                    peer["email"].as_str().is_some_and(|saved| saved.eq_ignore_ascii_case(email))
+            }) {
+                return Err(StatusCode::CONFLICT);
+            }
+            let mut peer = data.clone();
+            for unused in ["id", "password", "auth"].into_iter().filter(|field| *field != key) {
+                peer.as_object_mut().ok_or(StatusCode::INTERNAL_SERVER_ERROR)?.remove(unused);
+            }
+            peers.push(peer);
+            tx.execute(
+                "INSERT INTO client_inbounds (client_id,inbound_id,flow_override,created_at)
+                 VALUES (?1,?2,'',?3)", (id, inbound, now_ms),
+            ).map_err(internal)?;
+        } else {
+            peers.retain(|peer| peer["email"].as_str() != Some(email));
+            tx.execute("DELETE FROM client_inbounds WHERE client_id=?1 AND inbound_id=?2",
+                (id, inbound)).map_err(internal)?;
+        }
+        tx.execute("UPDATE inbounds SET settings=?2 WHERE id=?1", (inbound, settings.to_string()))
+            .map_err(internal)?;
+        changed = true;
+    }
+    if changed {
+        tx.execute(
+            "UPDATE client_traffics SET inbound_id=COALESCE(
+                (SELECT MIN(inbound_id) FROM client_inbounds WHERE client_id=?1), inbound_id)
+             WHERE email=?2 AND NOT EXISTS (
+                 SELECT 1 FROM client_inbounds WHERE client_id=?1 AND inbound_id=client_traffics.inbound_id
+             )", (id, email),
+        ).map_err(internal)?;
+        check_config(&tx, binary)?;
+    }
+    tx.commit().map_err(internal)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use std::{fs, os::unix::fs::PermissionsExt};
@@ -353,6 +447,7 @@ if grep -q rejected "$4"; then exit 13; fi
              CREATE TABLE inbound_client_ips (client_email TEXT);
              CREATE TABLE node_client_traffics (email TEXT);"
         ).unwrap();
+        let selection = |ids: &[i64]| InboundSelection { inbound_ids: ids.to_vec() };
         let request = |email| serde_json::from_value(json!({
             "client":{"email":email,"totalGB":4294967296_i64,"reverse":null,
                 "trafficReset":"never","trafficResetDay":1,"security":"auto","limitIp":0,"limitHwid":0,
@@ -373,6 +468,20 @@ if grep -q rejected "$4"; then exit 13; fi
         let config = crate::runtime_config::render_now(&db).unwrap();
         assert_eq!(config["inbounds"][0]["settings"]["clients"][0]["id"], original.0);
         assert_eq!(config["inbounds"][1]["settings"]["clients"][0]["id"], original.0);
+        db.execute("UPDATE client_traffics SET up=7 WHERE email='existing'", []).unwrap();
+        set_inbounds(&mut db, &binary, "existing", selection(&[1, 1]), false, 1100).unwrap();
+        set_inbounds(&mut db, &binary, "existing", selection(&[1]), false, 1200).unwrap();
+        assert_eq!(identity(&db), original);
+        let counters = db.query_row("SELECT inbound_id,up FROM client_traffics WHERE email='existing'",
+            [], |r| Ok((r.get::<_, i64>(0)?,r.get::<_, i64>(1)?))).unwrap();
+        assert_eq!(counters, (2,7));
+        assert_eq!(set_inbounds(&mut db, &binary, "existing", selection(&[1,99]), true, 1300),
+            Err(StatusCode::UNPROCESSABLE_ENTITY));
+        let links: i64 = db.query_row("SELECT count(*) FROM client_inbounds", [], |r| r.get(0)).unwrap();
+        assert_eq!(links, 1);
+        set_inbounds(&mut db, &binary, "existing", selection(&[1,1]), true, 1400).unwrap();
+        let config = crate::runtime_config::render_now(&db).unwrap();
+        assert_eq!(config["inbounds"][0]["settings"]["clients"][0]["id"], original.0);
         let patch = serde_json::from_value(json!({
             "comment":"staff","tgId":25,"enable":false,"totalGB":1600,"expiryTime":1234567890000_i64,
             "id":original.0,"uuid":original.0,"subId":original.1,"trafficReset":"never"
