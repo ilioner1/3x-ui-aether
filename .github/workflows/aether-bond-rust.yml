@@ -1,0 +1,33 @@
+name: Aether Bond Rust experiment
+on:
+  push:
+    branches: [aether-socks-bond]
+    paths:
+      - 'aether-socks-bond/rust-client/**'
+      - '.github/workflows/aether-bond-rust.yml'
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustc --version
+      - run: cargo build --release --manifest-path aether-socks-bond/rust-client/Cargo.toml
+      - run: python3 -m pip install -r aether-socks-bond/requirements.txt
+      - name: Compare both clients with 500 simultaneous lanes
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 aether-socks-bond/rust-client/compare.py \
+            --python-core aether-socks-bond/bond.py \
+            --rust-core aether-socks-bond/rust-client/target/release/aether-bond-rust \
+            --paths 500 | tee bond-rust-benchmark.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bond-rust-linux-amd64
+          path: |
+            aether-socks-bond/rust-client/target/release/aether-bond-rust
+            aether-socks-bond/rust-client/Cargo.lock
+            bond-rust-benchmark.json
