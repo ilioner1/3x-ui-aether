@@ -1,0 +1,308 @@
+"""Exercise the staged Rust panel with an SQLite database created by the released Go panel."""
+import base64
+import contextlib
+import http.cookiejar
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+BASE = "/preserved-panel/"
+USERNAME = "migration-owner"
+PASSWORD = "migration-only test password"
+CLIENT = "migration-smoke"
+SUB_PATH = "/preserved-sub/"
+PUBLIC_HOST = "edge.example.invalid"
+SUBSCRIPTION = "preserved-subscription"
+UUID = "c083484d-e092-4f41-8000-45bd773d5209"
+
+
+def free_port():
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        return listener.getsockname()[1]
+
+
+def run(*command, **kwargs):
+    subprocess.run(command, check=True, timeout=30, **kwargs)
+
+
+def request(browser, url, data=None, csrf=None):
+    headers = {"Accept": "application/json", "X-Requested-With": "XMLHttpRequest"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(data).encode()
+    if csrf is not None:
+        headers["X-CSRF-Token"] = csrf
+    with browser.open(urllib.request.Request(url, data=data, headers=headers), timeout=3) as response:
+        payload = json.load(response)
+    if not payload.get("success"):
+        raise AssertionError(f"Request failed at {url}: {payload}")
+    return payload["obj"]
+
+
+def sign_in(origin, process):
+    browser = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
+    )
+    base = origin + BASE
+    deadline = time.monotonic() + 20
+    while True:
+        try:
+            token = request(browser, base + "csrf-token")
+            break
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, TimeoutError):
+            if process.poll() is not None or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
+    request(browser, base + "login", {"username": USERNAME, "password": PASSWORD}, token)
+    return browser, base
+
+
+@contextlib.contextmanager
+def process(command, log, **kwargs):
+    with log.open("wb") as stream:
+        child = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT, **kwargs)
+        try:
+            yield child
+        except Exception:
+            print(log.read_text(errors="replace")[-12000:], file=sys.stderr)
+            raise
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+
+
+def rust_origin(child, log):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        match = re.search(r"Local panel preview listening on (http://127\.0\.0\.1:\d+)", log.read_text())
+        if match:
+            return match.group(1)
+        if child.poll() is not None:
+            break
+        time.sleep(0.1)
+    raise RuntimeError("Rust panel did not announce a listening address")
+
+
+def seed_data(database, template_path, sub_port):
+    template = json.loads(template_path.read_text())
+    outbound = {"tag": "existing-egress", "protocol": "blackhole", "settings": {}}
+    routing = {"type": "field", "domain": ["full:upgrade.invalid"], "outboundTag": outbound["tag"]}
+    template["outbounds"].append(outbound)
+    template["routing"]["rules"].append(routing)
+    with contextlib.closing(sqlite3.connect(database)) as connection, connection:
+        client = connection.execute(
+            "INSERT INTO clients (email, sub_id, uuid, enable, total_gb) VALUES (?, ?, ?, 1, ?)",
+            (CLIENT, SUBSCRIPTION, UUID, 1024),
+        )
+        streams = [
+            {"network": "ws", "security": "tls", "wsSettings": {"path": "/preserved-ws", "host": PUBLIC_HOST},
+             "tlsSettings": {"serverName": PUBLIC_HOST, "settings": {"fingerprint": "chrome"}}},
+            {"network": "tcp", "security": "none", "tcpSettings": {"header": {"type": "http",
+             "request": {"path": ["/preserved-http"], "headers": {"Host": ["request.example.invalid"]}},
+             "response": {"headers": {"Host": ["response.example.invalid"]}}}}},
+        ]
+        for index, stream in enumerate(streams, start=1):
+            settings = {"decryption": "none", "clients": [
+                {"id": UUID, "email": CLIENT, "subId": SUBSCRIPTION, "enable": True, "totalGB": 1024},
+            ]}
+            inbound = connection.execute(
+                """INSERT INTO inbounds (user_id, remark, enable, listen, port, protocol, settings,
+                    stream_settings, tag, sniffing, share_addr_strategy, share_addr)
+                   VALUES (1, ?, 1, '', ?, 'vless', ?, ?, ?, '{}', 'custom', ?)""",
+                (f"Migration {index}", free_port(), json.dumps(settings), json.dumps(stream),
+                 f"migration-{index}", PUBLIC_HOST),
+            )
+            connection.execute(
+                "INSERT INTO client_inbounds (client_id, inbound_id, flow_override) VALUES (?, ?, '')",
+                (client.lastrowid, inbound.lastrowid),
+            )
+        connection.execute(
+            """INSERT INTO client_traffics (inbound_id,email,enable,up,down,total,reset_count,last_online)
+               VALUES (?, ?, 1, 21, 33, 1024, 2, 1700000000000)""",
+            (inbound.lastrowid, CLIENT),
+        )
+        connection.execute(
+            "INSERT INTO clients (email, enable, wg_keep_alive_range) VALUES ('migration-orphan', 0, '0')",
+        )
+        sub_settings = {"subEnable": "true", "subPath": SUB_PATH, "subPort": str(sub_port),
+                        "subListen": "127.0.0.1", "subEncrypt": "true"}
+        for key, value in sub_settings.items():
+            connection.execute("DELETE FROM settings WHERE key=?", (key,))
+            connection.execute("INSERT INTO settings (key, value) VALUES (?, ?)", (key, value))
+        connection.execute(
+            "INSERT INTO settings (key, value) VALUES ('xrayTemplateConfig', ?)",
+            (json.dumps(template),),
+        )
+    return outbound, routing
+
+
+def verify_candidate(browser, base, outbound, routing):
+    clients = request(browser, base + "panel/api/clients/list")
+    client = next(record for record in clients if record["email"] == CLIENT)
+    assert (client["subId"], client["uuid"], client["totalGB"]) == (SUBSCRIPTION, UUID, 1024)
+
+    token = request(browser, base + "csrf-token")
+    config = json.loads(request(browser, base + "panel/api/xray/", {}, token))["xraySetting"]
+    assert outbound in config["outbounds"]
+    assert routing in config["routing"]["rules"]
+
+
+def exported_client(browser, base):
+    exports = request(browser, base + "panel/api/clients/export")
+    row = next(item for item in exports if item["client"]["email"] == CLIENT)
+    orphan = next(item for item in exports if item["client"]["email"] == "migration-orphan")
+    assert orphan["client"]["enable"] is False
+    assert orphan["client"]["keepAlive"] == 0
+    assert orphan["inboundIds"] is None
+    assert "traffic" not in orphan
+    assert row["client"]["id"] == UUID
+    assert row["client"]["subId"] == SUBSCRIPTION
+    assert len(row["inboundIds"]) == 2
+    assert row["traffic"] == {"up": 21, "down": 33, "resetCount": 2, "lastOnline": 1700000000000}
+    return exports
+
+
+def subscription_at(origin):
+    request = urllib.request.Request(origin + SUB_PATH + SUBSCRIPTION, headers={"Accept": "text/plain"})
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            with urllib.request.urlopen(request, timeout=3) as response:
+                body = base64.b64decode(response.read(), validate=True).decode()
+            break
+        except urllib.error.URLError as error:
+            if not isinstance(error.reason, ConnectionRefusedError) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
+    links = body.splitlines()
+    assert len(links) == 2, f"Expected both inbounds in the subscription: {links}"
+    assert all(link.startswith(f"vless://{UUID}@{PUBLIC_HOST}:") for link in links), links
+    return body
+
+
+def check_restricted_owner(rust, candidate, frontend, xray, log):
+    command = [rust, "create-restricted-owner", candidate, "delegated-office", "office-owner"]
+    created = subprocess.run(command, check=True, capture_output=True, timeout=30)
+    account = json.loads(created.stdout)
+    assert account["id"] > 0 and account["loginSlug"] == "delegated-office"
+    assert account["username"] == "office-owner" and len(account["password"]) == 32
+    duplicate = subprocess.run(command, capture_output=True, timeout=30)
+    assert duplicate.returncode != 0 and not duplicate.stdout
+
+    with process([rust, "serve-migration-preview", candidate, frontend, xray], log) as child:
+        origin = rust_origin(child, log)
+        base = origin + BASE
+        api = base + "restricted/api/"
+        adapter = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        credentials = {key: account[key] for key in ("username", "password")}
+        login = urllib.request.Request(
+            api + "login/" + account["loginSlug"],
+            data=json.dumps(credentials).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with adapter.open(login, timeout=10) as response:
+            token = json.load(response)["token"]
+            assert response.headers["Cache-Control"] == "no-store"
+        headers = {"Authorization": f"Bearer {token}"}
+        with adapter.open(urllib.request.Request(api + "admins", headers=headers), timeout=5) as response:
+            assert isinstance(json.load(response), list)
+        form = b"xraySetting=%7B%22routing%22%3A%7B%22rules%22%3A%5B%5D%7D%7D"
+        mint = b"name=escape-test&scope=admin&expiresAt=0"
+        for method, endpoint, data, status in (
+            ("POST", api + "api-tokens", mint, 403),
+            ("GET", api + "inbounds", None, 403),
+            ("GET", api + "outbounds", None, 403),
+            ("GET", api + "routing", None, 403),
+            ("POST", api + "routing", form, 403),
+            ("GET", base + "panel/api/setting/apiTokens", None, 401),
+            ("POST", base + "panel/api/setting/apiTokens/create", mint, 401),
+            ("POST", base + "panel/api/setting/apiTokens/setEnabled/1", b"enabled=true", 401),
+            ("GET", base + "panel/api/inbounds/list", None, 401),
+            ("POST", base + "panel/api/inbounds/add", b"remark=escape-test", 401),
+            ("GET", base + "panel/api/xray/getDefaultJsonConfig", None, 401),
+            ("POST", base + "panel/api/xray/", b"", 401),
+            ("POST", base + "panel/api/xray/update", form, 401),
+        ):
+            attempt = urllib.request.Request(endpoint, data=data, headers=headers, method=method)
+            try:
+                adapter.open(attempt, timeout=5)
+            except urllib.error.HTTPError as error:
+                assert error.code == status, (method, endpoint, error.code)
+            else:
+                raise AssertionError(f"Restricted owner accessed {method} {endpoint}")
+
+
+def test_upgrade(rust, legacy, frontend, template):
+    with tempfile.TemporaryDirectory(prefix="xui-upgrade-") as directory:
+        root = Path(directory)
+        database_dir = root / "legacy-db"
+        database_dir.mkdir()
+        (root / "log").mkdir()
+        port = free_port()
+        sub_port = free_port()
+        environment = dict(
+            os.environ,
+            XUI_DB_TYPE="sqlite",
+            XUI_DB_FOLDER=str(database_dir),
+            XUI_BIN_FOLDER=str(legacy.parent / "bin"),
+            XUI_LOG_FOLDER=str(root / "log"),
+            XUI_PORT=str(port),
+        )
+        run(
+            legacy, "setting", "-username", USERNAME, "-password", PASSWORD,
+            "-webBasePath", BASE, "-listenIP", "127.0.0.1", "-port", str(port),
+            env=environment, cwd=root,
+        )
+        databases = list(database_dir.glob("*.db"))
+        assert len(databases) == 1, f"Expected a database created by x-ui, found {databases}"
+        source = databases[0]
+        candidate = root / "candidate.db"
+        legacy_origin = f"http://127.0.0.1:{port}"
+
+        with process([legacy], root / "legacy-before.log", env=environment, cwd=root) as child:
+            sign_in(legacy_origin, child)
+
+        outbound, routing = seed_data(source, template, sub_port)
+        run(rust, "stage-sqlite", source, candidate)
+        run(rust, "compare-sqlite", source, candidate)
+        log = root / "rust.log"
+        with process([rust, "serve-preview", candidate, frontend], log) as child:
+            browser, base = sign_in(rust_origin(child, log), child)
+            verify_candidate(browser, base, outbound, routing)
+            rust_export = exported_client(browser, base)
+        run(rust, "compare-sqlite", source, candidate)
+        check_restricted_owner(rust, candidate, frontend, legacy.parent / "bin/xray-linux-amd64", log)
+
+        with process([legacy], root / "legacy-after.log", env=environment, cwd=root) as child:
+            browser, base = sign_in(legacy_origin, child)
+            legacy_export = exported_client(browser, base)
+            legacy_body = subscription_at(f"http://127.0.0.1:{sub_port}")
+
+        assert rust_export == legacy_export, (rust_export, legacy_export)
+
+        with process([rust, "serve-subscriptions-preview", candidate, PUBLIC_HOST], log) as child:
+            rust_body = subscription_at(rust_origin(child, log))
+        assert rust_body == legacy_body, f"Subscription differs: {rust_body!r} != {legacy_body!r}"
+        print("Released Go panel authenticated before and after staging. Rust retained the client, outbound and rule.")
+
+
+if __name__ == "__main__":
+    test_upgrade(*(Path(argument).resolve() for argument in sys.argv[1:]))

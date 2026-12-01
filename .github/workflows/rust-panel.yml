@@ -1,0 +1,52 @@
+name: Rust panel
+on:
+  push:
+    branches: [feat/rust-panel-backend]
+    paths: ['rust-panel/**', 'frontend/**', 'internal/web/service/config.json', '.github/workflows/rust-panel.yml']
+  pull_request:
+    paths: ['rust-panel/**', 'frontend/**', 'internal/web/service/config.json', '.github/workflows/rust-panel.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust-panel
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --all-targets
+      - run: cargo build --release
+      - name: Smoke test against the Xray from the existing panel release
+        env:
+          LEGACY_RELEASE: https://github.com/ilioner1/3x-ui-aether/releases/download/v3.11.0-aether.16/x-ui-linux-amd64.tar.gz
+          LEGACY_SHA256: 1de4f53281e00c873ecad80b3c5d533a7c655e43ead2bbc2ff986470adb8b7f4
+        run: |
+          curl -fsSL --retry 3 "$LEGACY_RELEASE" -o "$RUNNER_TEMP/legacy.tar.gz"
+          echo "$LEGACY_SHA256  $RUNNER_TEMP/legacy.tar.gz" | sha256sum --check
+          tar -xf "$RUNNER_TEMP/legacy.tar.gz" -C "$RUNNER_TEMP"
+          python3 tests/runtime_smoke.py target/release/xui-rust-panel "$RUNNER_TEMP/x-ui/bin/xray-linux-amd64"
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci && npm run build
+        working-directory: frontend
+      - name: Smoke test staged panel on the released panel database
+        run: |
+          python3 tests/panel_upgrade_smoke.py target/release/xui-rust-panel \
+            "$RUNNER_TEMP/x-ui/x-ui" ../internal/web/dist ../internal/web/service/config.json
+      - run: |
+          mkdir -p package
+          cp target/release/xui-rust-panel README.md package/
+          cp -a ../internal/web/dist package/frontend-dist
+          test -s package/frontend-dist/index.html
+          test -s package/frontend-dist/login.html
+          tar -czf xui-rust-panel-preview-linux-x86_64.tar.gz -C package xui-rust-panel README.md frontend-dist
+          sha256sum xui-rust-panel-preview-linux-x86_64.tar.gz > xui-rust-panel-preview-linux-x86_64.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xui-rust-panel-preview-linux-x86_64
+          path: rust-panel/xui-rust-panel-preview-linux-x86_64.tar.gz*
+          if-no-files-found: error
