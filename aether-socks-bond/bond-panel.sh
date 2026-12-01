@@ -1,40 +1,310 @@
 #!/usr/bin/env bash
 set -u
+umask 077
 
 if (( EUID != 0 )) || [[ ! -d /run/systemd/system ]]; then
-    echo "Run with sudo on a systemd host." >&2
+    echo "Run this menu with sudo on a systemd host." >&2
     exit 1
 fi
 
-source_dir=$(cd -- "$(dirname -- "$0")" && pwd) || exit 1
+source_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
+installer="$source_dir/install-service.sh"
 
-update_tunnel() {
-    local file unit selected
-    local -a units=()
+accent='' dim='' reset=''
+if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then
+    accent=$'\033[1;36m'
+    dim=$'\033[2m'
+    reset=$'\033[0m'
+fi
+
+detect_public_ip() {
+    local candidate
+    candidate=$(ip -4 route get 1.1.1.1 2>/dev/null |
+        awk '{for(i=1;i<NF;i++) if ($i == "src") {print $(i+1); exit}}')
+    if [[ -n $candidate ]] && is_public_ipv4 "$candidate"; then
+        printf '%s\n' "$candidate"
+        return
+    fi
+    candidate=$(curl -4 -fsS --noproxy '*' --max-time 5 https://api.ipify.org 2>/dev/null) || return 1
+    is_public_ipv4 "$candidate" && printf '%s\n' "$candidate"
+}
+
+is_public_ipv4() {
+    python3 -c 'import ipaddress,sys; ip=ipaddress.IPv4Address(sys.argv[1]); sys.exit(not ip.is_global or ip.is_multicast)' "$1" 2>/dev/null
+}
+
+port_free() {
+    local listeners
+    listeners=$(ss -Hltn "sport = :$1") && [[ -z $listeners ]]
+}
+
+list_tunnels() {
+    local file unit service port state enabled
+    printf '%-27s %-8s %-12s %s\n' "Tunnel" "Port" "State" "Startup"
     for file in /etc/systemd/system/aether-bond-*.service; do
-        [[ -f "$file" ]] || continue
+        [[ -f $file ]] || continue
         unit=${file##*/}
-        [[ "$unit" =~ ^aether-bond-(client|gateway)(-[a-z0-9][a-z0-9_-]*)?\.service$ ]] || continue
-        units+=("$unit")
-        printf '  [%s] %s\n' "${#units[@]}" "$unit"
+        service=${unit#aether-bond-}
+        service=${service%.service}
+        port=-
+        if [[ -r /etc/aether-bond/$service/port ]]; then
+            read -r port < "/etc/aether-bond/$service/port"
+        elif [[ $service == client ]]; then
+            port=1080
+        fi
+        state=$(systemctl is-active "$unit")
+        enabled=$(systemctl is-enabled "$unit")
+        printf '%-27s %-8s %-12s %s\n' "$service" "$port" "$state" "$enabled"
     done
-    if (( ${#units[@]} == 0 )); then
-        echo "No installed Bond tunnels found." >&2
+}
+
+select_tunnel() {
+    local file name
+    local -a choices=()
+    list_tunnels
+    for file in /etc/systemd/system/aether-bond-*.service; do
+        [[ -f $file ]] || continue
+        name=${file##*/}
+        name=${name#aether-bond-}
+        choices+=("${name%.service}")
+        printf '  [%s] %s\n' "${#choices[@]}" "${choices[-1]}"
+    done
+    if (( ${#choices[@]} == 0 )); then
+        echo "No installed tunnels."
         return 1
     fi
-    read -rp "Tunnel number: " selected || return 1
-    if [[ ! "$selected" =~ ^[1-9][0-9]{0,3}$ ]] || (( selected > ${#units[@]} )); then
-        echo "Invalid tunnel number." >&2
+    read -rp "Tunnel number or name: " selected || return 1
+    if [[ $selected =~ ^[1-9][0-9]{0,4}$ ]] && (( selected <= ${#choices[@]} )); then
+        selected=${choices[selected-1]}
+    fi
+    if [[ ! $selected =~ ^(client|gateway)(-[a-z0-9][a-z0-9_-]{0,31})?$ ]] ||
+        [[ ! -f /etc/systemd/system/aether-bond-$selected.service ]]; then
+        echo "Tunnel not found." >&2
         return 1
     fi
-    python3 "$source_dir/update-bond.py" "${units[selected-1]}"
+    unit="aether-bond-$selected.service"
+}
+
+tunnel_status() {
+    local invocation
+    select_tunnel || return 1
+    systemctl status --no-pager "$unit"
+    invocation=$(systemctl show -p InvocationID --value "$unit")
+    if [[ $selected == client* && -n $invocation && $invocation != 00000000000000000000000000000000 ]]; then
+        journalctl "_SYSTEMD_INVOCATION_ID=$invocation" --no-pager -o cat |
+            awk '/^Path (online|offline) / {last=$0} END {if (last) print last; else print "No path has connected in this service run."}'
+    fi
+}
+
+install_tunnel() {
+    local role name ip override port service suggested
+    printf '\n  [1] Foreign server  /  Gateway\n  [2] Iran server     /  Client\n\n'
+    read -rp "Select role [1/2]: " role || return 1
+    case $role in
+        1|gateway) role=gateway ;;
+        2|client) role=client ;;
+        *) echo "Choose 1 or 2."; return 1 ;;
+    esac
+    read -rp "Name (blank for default): " name || return 1
+    if [[ -n $name && ! $name =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]; then
+        echo "Invalid tunnel name."
+        return 1
+    fi
+    service=$role${name:+-$name}
+    if [[ -f /etc/systemd/system/aether-bond-$service.service ]]; then
+        echo "Tunnel already exists. Use Change destination for an installed client."
+        return 1
+    fi
+    if [[ $role == gateway ]]; then
+        if ip=$(detect_public_ip); then
+            printf 'Detected public IPv4: %s\n' "$ip"
+            read -rp "Press Enter to use it, or enter a different IPv4: " override || return 1
+            ip=${override:-$ip}
+        else
+            read -rp "Public IPv4 could not be detected. Enter it: " ip || return 1
+        fi
+        suggested=''
+        for port in 443 8443 2053 2083 9443; do
+            if port_free "$port"; then
+                suggested=$port
+                break
+            fi
+        done
+        if [[ -n $suggested && $suggested != 443 ]]; then
+            printf 'TCP 443 is occupied. Suggested free TCP port: %s\n' "$suggested"
+        fi
+        read -rp "Gateway port${suggested:+ [$suggested]}: " port || return 1
+        port=${port:-$suggested}
+        if [[ ! $port =~ ^[1-9][0-9]{0,4}$ ]] || (( port > 65535 )); then
+            echo "Enter a valid TCP port."
+            return 1
+        fi
+        if ! port_free "$port"; then
+            echo "TCP $port is occupied. Choose another port."
+            return 1
+        fi
+        BOND_INSTANCE="$name" BOND_LISTEN_PORT="$port" bash "$installer" gateway-ip "$ip" &&
+            printf '\n%sPairing token%s (paste it on the Iran server)\n' "$accent" "$reset" &&
+            BOND_INSTANCE="$name" bash "$installer" pairing-token
+    else
+        read -rp "Gateway IP (Enter for new tokens): " ip || return 1
+        read -rp "Local SOCKS port [1080]: " port || return 1
+        BOND_INSTANCE="$name" BOND_LISTEN_PORT="${port:-1080}" bash "$installer" pair "$ip"
+    fi
+}
+
+change_destination() (
+    local ip name port health startup service_dir backup invocation previous_invocation
+    select_tunnel || return 1
+    if [[ $selected != client && $selected != client-* ]]; then
+        echo "Choose an installed client tunnel."
+        return 1
+    fi
+    name=${selected#client}
+    name=${name#-}
+    service_dir="/etc/aether-bond/$selected"
+    port=1080
+    if [[ -r $service_dir/port ]]; then
+        read -r port < "$service_dir/port"
+    fi
+    read -rp "New gateway IP (Enter for new tokens): " ip || return 1
+    backup=$(mktemp -d) || return 1
+    if ! cp -a -- "$service_dir" "$backup/settings" ||
+        ! cp -a -- "/etc/systemd/system/$unit" "$backup/unit"; then
+        rm -rf -- "$backup"
+        return 1
+    fi
+    previous_invocation=$(systemctl show -p InvocationID --value "$unit")
+    health=$(systemctl is-active "$unit")
+    startup=$(systemctl is-enabled "$unit")
+    rollback() {
+        echo "Restoring the previous destination."
+        systemctl stop "$unit"
+        rm -f -- "$service_dir/gateway-ca.pem" "$service_dir/port" "$service_dir/token"
+        if cp -a -- "$backup/settings/." "$service_dir/" &&
+            cp -a -- "$backup/unit" "/etc/systemd/system/$unit" &&
+            systemctl daemon-reload &&
+            { [[ $startup != disabled ]] || systemctl disable "$unit"; } &&
+            { [[ $health != active ]] || systemctl start "$unit"; }; then
+            rm -rf -- "$backup"
+        else
+            echo "Restore failed. Backup retained at $backup." >&2
+        fi
+    }
+    trap rollback EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    BOND_INSTANCE="$name" BOND_LISTEN_PORT="$port" bash "$installer" pair "$ip" || return 1
+    invocation=$(systemctl show -p InvocationID --value "$unit")
+    if [[ -z $invocation || $invocation == "$previous_invocation" ]]; then
+        return 1
+    fi
+    echo "Waiting for an authenticated MASQUE path on the new gateway..."
+    for ((attempt=0; attempt<75; attempt++)); do
+        if journalctl "_SYSTEMD_INVOCATION_ID=$invocation" --no-pager -o cat |
+            grep 'Path online .*transport=WARP/masque' >/dev/null; then
+            trap - EXIT
+            rm -rf -- "$backup"
+            echo "Destination changed. Local SOCKS port: $port"
+            return 0
+        fi
+        sleep 1
+    done
+    echo "No authenticated MASQUE path opened within 75 seconds." >&2
+    return 1
+)
+
+remove_tunnel() {
+    local answer
+    select_tunnel || return 1
+    read -rp "Type $selected to remove the service, configuration and local state: " answer || return 1
+    [[ $answer == "$selected" ]] || return 1
+    systemctl disable --now "$unit" &&
+        systemctl clean --what=state "$unit" &&
+        rm -f -- "/etc/systemd/system/$unit" "/etc/systemd/system/$unit.d/50-bond-nofile.conf" &&
+        rm -rf -- "/etc/aether-bond/$selected" "/opt/aether-bond/$selected" &&
+        systemctl daemon-reload &&
+        echo "Tunnel removed."
+}
+
+extend_ipv6_peers() {
+    local peers
+    select_tunnel || return 1
+    peers="/opt/aether-bond/$selected/peers-masque.txt"
+    if [[ $selected != client* || ! -f $peers ]] ||
+        ! grep -Fq -- '--aether-mode masque' "/etc/systemd/system/$unit"; then
+        echo "Choose an installed MASQUE client."
+        return 1
+    fi
+    python3 - "$peers" "$source_dir/peers-masque.txt" <<'PY'
+import ipaddress
+import os
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+installed, bundled = map(Path, sys.argv[1:])
+original = installed.read_text(encoding="utf-8")
+
+def addresses(contents):
+    for line in contents.splitlines():
+        if entry := line.partition("#")[0].strip():
+            yield ipaddress.ip_address(entry)
+
+current = list(addresses(original))
+seen = set(current)
+new = [
+    peer for peer in dict.fromkeys(addresses(bundled.read_text(encoding="ascii")))
+    if peer.version == 6 and peer not in seen
+]
+if len(current) + len(new) > 10000:
+    sys.exit("Adding the IPv6 candidates would exceed the 10,000-peer limit.")
+if new:
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=installed.parent, delete=False
+    ) as staged:
+        try:
+            os.fchmod(staged.fileno(), stat.S_IMODE(installed.stat().st_mode))
+            staged.write(original.rstrip() + "\n\n# Bundled IPv6 MASQUE candidates\n")
+            staged.writelines(f"{peer}\n" for peer in new)
+            staged.close()
+            os.replace(staged.name, installed)
+        finally:
+            Path(staged.name).unlink(missing_ok=True)
+print(f"Added {len(new)} IPv6 candidates. The client reads the list on its next discovery pass.")
+PY
+}
+
+update_tunnel_core() {
+    select_tunnel || return 1
+    python3 "$source_dir/update-bond.py" "$unit"
 }
 
 while true; do
-    printf '\nAETHER BOND\n [10] Update installed tunnel\n  [0] Exit\n'
+    printf '\n%s========= AETHER BOND =========%s\n' "$accent" "$reset"
+    printf '\n%sMonitor%s\n' "$dim" "$reset"
+    printf '%s\n' '  [1] List tunnels' '  [2] Tunnel status' '  [3] Recent logs'
+    printf '\n%sManage%s\n' "$dim" "$reset"
+    printf '%s\n' '  [4] Install / add tunnel' '  [5] Change client destination' \
+        '  [6] Show gateway pairing token' '  [7] Restart tunnel' \
+        '  [8] Remove tunnel' '  [9] Add bundled IPv6 candidates' \
+        ' [10] Update installed tunnel core' '  [0] Exit'
     read -rp "Select: " action || exit 0
-    case "$action" in
-        10) update_tunnel ;;
+    case $action in
+        1) list_tunnels ;;
+        2) tunnel_status ;;
+        3) select_tunnel && journalctl -u "$unit" -n 40 --no-pager ;;
+        4) install_tunnel ;;
+        5) change_destination ;;
+        6) if select_tunnel && [[ $selected == gateway || $selected == gateway-* ]]; then
+               name=${selected#gateway}
+               BOND_INSTANCE="${name#-}" bash "$installer" pairing-token
+           fi ;;
+        7) select_tunnel && systemctl restart "$unit" ;;
+        8) remove_tunnel ;;
+        9) extend_ipv6_peers ;;
+        10) update_tunnel_core ;;
         0) exit 0 ;;
         *) echo "Invalid option." ;;
     esac
