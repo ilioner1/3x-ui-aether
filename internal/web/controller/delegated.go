@@ -76,6 +76,7 @@ type delegatedView struct {
 
 func (a *delegatedController) register(g *gin.RouterGroup) {
 	csrf := middleware.CSRFMiddleware(getRemoteIp)
+	a.registerRestrictedOwner(g)
 	// Retain the legacy endpoints so saved admin links can still reach the panel.
 	for _, prefix := range []string{"/admin", "/delegate"} {
 		root := g.Group(prefix)
@@ -463,6 +464,14 @@ func (a *delegatedController) saveAdmin(c *gin.Context) {
 }
 
 func (a *delegatedController) finishAdminSave(c *gin.Context, message string) {
+	if c.GetBool("restrictedOwner") {
+		if message != "" {
+			c.String(http.StatusBadRequest, "%s", message)
+			return
+		}
+		c.Redirect(http.StatusSeeOther, c.GetString("base_path")+"restricted-owner/")
+		return
+	}
 	if isAjax(c) {
 		pureJsonMsg(c, http.StatusOK, message == "", message)
 		return

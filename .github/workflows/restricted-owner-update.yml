@@ -1,0 +1,56 @@
+name: Build restricted owner update
+on:
+  push:
+    branches: [release/restricted-owner-go]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - run: npm ci && npm run build
+        working-directory: frontend
+      - name: Compile stable fork with restricted owner
+        run: |
+          gofmt -w internal/web/controller/restricted_owner.go
+          CGO_ENABLED=1 go build -ldflags="-s -w -linkmode external -extldflags '-static'" -o "$RUNNER_TEMP/new-panel" .
+      - name: Verify live login isolation and prepare update
+        run: |
+          set -Eeuo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/ilioner1/3x-ui-aether/releases/download/v3.11.0-aether.16/x-ui-linux-amd64.tar.gz -o legacy.tar.gz
+          echo '1de4f53281e00c873ecad80b3c5d533a7c655e43ead2bbc2ff986470adb8b7f4  legacy.tar.gz' | sha256sum -c
+          tar -xf legacy.tar.gz
+          export XUI_DB_FOLDER="$RUNNER_TEMP/db" XUI_BIN_FOLDER="$RUNNER_TEMP/x-ui/bin" XUI_LOG_FOLDER="$RUNNER_TEMP/log"
+          mkdir -p "$XUI_DB_FOLDER" "$XUI_LOG_FOLDER"
+          ./x-ui/x-ui setting -port 18539 -listenIP 127.0.0.1 -webBasePath /existing/
+          sudo install -d /etc/x-ui-restricted-owner
+          password=$(openssl rand -hex 24)
+          printf '%s' "$password" | sha256sum | cut -d' ' -f1 | sudo tee /etc/x-ui-restricted-owner/password.sha256 >/dev/null
+          ./new-panel >panel.log 2>&1 &
+          child=$!
+          trap 'kill "$child" 2>/dev/null || true' EXIT
+          url=http://127.0.0.1:18539/existing
+          curl --retry 20 --retry-connrefused --retry-delay 1 -fsS "$url/csrf-token" >/dev/null
+          test "$(curl -s -o /dev/null -w '%{http_code}' "$url/restricted-owner/")" = 401
+          curl -fsS -u "restricted-owner:$password" "$url/restricted-owner/" | grep -q 'name="csrf"'
+          test "$(curl -s -u "restricted-owner:$password" -d 'username=forbidden' -o /dev/null -w '%{http_code}' "$url/restricted-owner/account")" = 403
+          for action in setting/apiTokens/create xray/update inbounds/add; do
+            code=$(curl -s -u "restricted-owner:$password" -d 'name=test' -o /dev/null -w '%{http_code}' "$url/panel/api/$action")
+            case "$code" in 401|403|404|307|302) ;; *) echo "Unexpected status $code on $action"; exit 1;; esac
+          done
+          gzip -c new-panel >x-ui-linux-amd64.gz
+          sed -e "s/ORIGINAL_HASH/$(sha256sum x-ui/x-ui | cut -d' ' -f1)/g" -e "s/UPDATED_HASH/$(sha256sum new-panel | cut -d' ' -f1)/g" "$GITHUB_WORKSPACE/scripts/update-restricted-owner.sh" > update-restricted-owner.sh
+          bash -n update-restricted-owner.sh
+      - name: Publish opt-in live update
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v3.11.0-aether.16-owner.1 "$RUNNER_TEMP/x-ui-linux-amd64.gz" "$RUNNER_TEMP/update-restricted-owner.sh" --target "$GITHUB_SHA" --prerelease --latest=false --title "Restricted owner update for v3.11.0-aether.16 (Linux amd64)" --notes "Updates the existing Go service executable and keeps the existing database and runtime binaries. Open restricted-owner/ under the current panel URL. Restore with sudo /etc/x-ui-restricted-owner/switch rollback."
