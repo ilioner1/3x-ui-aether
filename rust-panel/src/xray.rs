@@ -35,6 +35,8 @@ pub struct Runtime {
     process: XrayProcess,
     bridges: Vec<(String, RunningBridge)>,
     unavailable_tags: BTreeSet<String>,
+    #[cfg(unix)]
+    _lock: nix::fcntl::Flock<std::fs::File>,
 }
 
 impl Runtime {
@@ -50,6 +52,8 @@ impl Runtime {
     ) -> io::Result<Self> {
         let binary = binary.canonicalize()?;
         let work_directory = work_directory.canonicalize()?;
+        #[cfg(unix)]
+        let _lock = lock_runtime_directory(&work_directory)?;
         let bridges = prepare_bridges(&mut config, namespace, |port| {
             TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
         })?;
@@ -85,11 +89,25 @@ impl Runtime {
             process,
             bridges: running,
             unavailable_tags,
+            #[cfg(unix)]
+            _lock,
         })
     }
 
     pub fn unavailable_tags(&self) -> &BTreeSet<String> {
         &self.unavailable_tags
+    }
+
+    /// Detect a child failure and let the supervisor restart the whole generation.
+    pub fn check_health(&mut self) -> io::Result<()> {
+        if !self.is_running()? {
+            return Err(io::Error::other("Xray stopped"));
+        }
+        let failed = self.failed_bridges()?;
+        if failed.len() > self.unavailable_tags.len() {
+            return Err(io::Error::other("An active Aether sidecar stopped"));
+        }
+        Ok(())
     }
 
     pub fn is_running(&mut self) -> io::Result<bool> {
@@ -105,6 +123,19 @@ impl Runtime {
         }
         Ok(failed)
     }
+}
+
+#[cfg(unix)]
+fn lock_runtime_directory(directory: &Path) -> io::Result<nix::fcntl::Flock<std::fs::File>> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    if directory.metadata()?.permissions().mode() & 0o077 != 0 {
+        return Err(invalid("Xray runtime directory must be private (mode 0700)"));
+    }
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .mode(0o600).custom_flags(nix::libc::O_NOFOLLOW).open(directory.join(".runtime.lock"))?;
+    nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock)
+        .map_err(|(_, error)| io::Error::from_raw_os_error(error as i32))
 }
 
 fn prepare_bridges(
@@ -274,6 +305,7 @@ while :; do sleep 0.1; done
     #[test]
     fn unavailable_masque_psiphon_uses_same_tag_and_blocks_the_route() {
         let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let binary = fake_xray(dir.path());
         let routing = json!({"rules":[{"type":"field","inboundTag":["in-1"],"outboundTag":"masque-psiphon"}]});
         let mut runtime = Runtime::start(
@@ -293,6 +325,8 @@ while :; do sleep 0.1; done
             Duration::from_secs(1),
         ).unwrap();
         assert!(runtime.is_running().unwrap());
+        runtime.check_health().unwrap();
+        assert_eq!(lock_runtime_directory(dir.path()).err().unwrap().kind(), io::ErrorKind::WouldBlock);
         assert_eq!(runtime.failed_bridges().unwrap(), BTreeSet::from(["masque-psiphon".to_owned()]));
         let config_path = dir.path().join("config.json");
         let config = read_json(&config_path);

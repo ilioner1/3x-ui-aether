@@ -9,6 +9,10 @@ fn main() -> ExitCode {
             inspect_sqlite(Path::new(database)).map(|inventory| println!("{inventory:#?}"))
         }
         [command, binary, config] if command == "check-xray" => check_xray(binary.as_ref(), config.as_ref()),
+        #[cfg(unix)]
+        [command, xray, aether, state, work, config] if command == "run-xray" => {
+            run_xray(xray.as_ref(), aether.as_ref(), state.as_ref(), work.as_ref(), config.as_ref())
+        }
         [command, source, destination] if command == "stage-sqlite" => {
             migration::stage_sqlite(Path::new(source), Path::new(destination))
                 .map(|()| println!("Verified SQLite upgrade candidate saved."))
@@ -23,6 +27,8 @@ fn main() -> ExitCode {
         _ => {
             eprintln!("Usage: xui-rust-panel inspect-sqlite <database-copy>");
             eprintln!("       xui-rust-panel check-xray <xray-binary> <config-copy>");
+            #[cfg(unix)]
+            eprintln!("       xui-rust-panel run-xray <xray> <aether> <aether-state> <private-runtime-dir> <exported-config>");
             eprintln!("       xui-rust-panel stage-sqlite <source-database> <new-candidate>");
             eprintln!("       xui-rust-panel compare-sqlite <before-copy> <after-copy>");
             eprintln!("       xui-rust-panel serve-preview <database-copy> <built-ui>");
@@ -73,4 +79,46 @@ fn check_xray(binary: &Path, config: &Path) -> Result<(), Box<dyn std::error::Er
     xray::check(binary, scratch.path(), "live", value)?;
     println!("Xray accepted the staged configuration.");
     Ok(())
+}
+
+#[cfg(unix)]
+fn run_xray(
+    xray_binary: &Path, aether_binary: &Path, aether_state: &Path,
+    runtime_dir: &Path, input: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::time::Duration;
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let input = input.canonicalize()?;
+    if runtime_dir.canonicalize()?.join("config.json") == input {
+        return Err("The input configuration must be outside the generated runtime config path".into());
+    }
+    let config = serde_json::from_reader(fs::File::open(input)?)?;
+    let xray_binary = xray_binary.to_path_buf();
+    let aether_binary = aether_binary.to_path_buf();
+    let aether_state = aether_state.to_path_buf();
+    let runtime_dir = runtime_dir.to_path_buf();
+    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+        let mut term = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut startup = tokio::task::spawn_blocking(move || xray::Runtime::start(
+            &xray_binary, &aether_binary, &aether_state, &runtime_dir,
+            "live", config, Duration::from_secs(30),
+        ));
+
+        let mut runtime = tokio::select! {
+            result = &mut startup => result??,
+            _ = term.recv() => { drop(startup.await?); return Ok(()); },
+            _ = interrupt.recv() => { drop(startup.await?); return Ok(()); },
+        };
+        println!("Xray started with {} blocked Aether route(s)", runtime.unavailable_tags().len());
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                _ = term.recv() => return Ok(()),
+                _ = interrupt.recv() => return Ok(()),
+                _ = interval.tick() => runtime.check_health()?,
+            }
+        }
+    })
 }
