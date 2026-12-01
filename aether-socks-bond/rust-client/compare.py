@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import signal
 import subprocess
 import sys
 import tempfile
@@ -38,7 +39,7 @@ async def echo(reader, writer):
 async def running(command, path):
     with path.open("wb") as log:
         proc = await asyncio.create_subprocess_exec(
-            *map(str, command), stdout=log, stderr=log,
+            *map(str, command), stdout=log, stderr=log, start_new_session=True,
             env={**os.environ, "BOND_TOKEN": TOKEN, "PYTHONUNBUFFERED": "1"},
         )
         try:
@@ -47,8 +48,8 @@ async def running(command, path):
             print(path.read_text(errors="replace")[-4000:], file=sys.stderr)
             raise
         finally:
-            if proc.returncode is None:
-                proc.terminate()
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGTERM)
             try:
                 await asyncio.wait_for(proc.wait(), 4)
             except TimeoutError:
@@ -127,6 +128,41 @@ async def measure(command, flags, paths, port, target, logfile):
         }
 
 
+async def verify_masque_fixture(args, root, cert, gateway_port, target_port):
+    aether = root / "aether-fixture"
+    fixture = args.python_core.resolve().with_name("test_warp_core_fixture.py")
+    aether.write_text(f"#!{sys.executable}\n{fixture.read_text()}")
+    aether.chmod(0o700)
+    peers = root / "masque-peers.txt"
+    peers.write_text("162.159.199.230\n2606:4700:103::1\n")
+    port = free_port()
+    logs = root / "masque.log"
+    command = [args.rust_core.resolve(), "client", "--url", f"wss://localhost:{gateway_port}/bond",
+               "--ca-file", cert, "--socks-port", port, "--endpoints", peers,
+               "--aether-bin", aether, "--aether-state", root / "warp-state",
+               "--aether-mode", "masque", "--aether-transport", "h2", "--max-paths", 2]
+    async with running(command, logs) as proc:
+        await wait_log(proc, logs, "active=2 ipv4=1 ipv6=1 transport=WARP/masque")
+        async with asyncio.timeout(30):
+            await transfer(port, target_port, 64)
+
+    logs = root / "masque-unavailable.log"
+    command[command.index("--aether-bin") + 1] = "/usr/bin/false"
+    async with running(command, logs) as proc:
+        await wait_log(proc, logs, "Path check failed ", 2)
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            writer.write(b"\x05\x01\x00")
+            await writer.drain()
+            assert await reader.readexactly(2) == b"\x05\x00"
+            writer.write(b"\x05\x01\x00\x01\x7f\x00\x00\x01" + target_port.to_bytes(2, "big"))
+            await writer.drain()
+            assert (await reader.readexactly(10))[:2] == b"\x05\x01"
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--python-core", type=Path, required=True)
@@ -159,7 +195,10 @@ async def main():
                 results = {}
                 for label, command in (("python", python), ("rust", [args.rust_core.resolve()])):
                     results[label] = await measure(command, flags, args.paths, socks_port, target, tmp / f"{label}.log")
-                print(json.dumps({"paths": args.paths, "transport": "loopback TLS WebSocket", **results}, indent=2))
+                await verify_masque_fixture(args, tmp, cert, gateway_port, target)
+                print(json.dumps({"paths": args.paths, "transport": "loopback TLS WebSocket",
+                                  "masque_fixture_dual_stack_and_no_direct_fallback": True,
+                                  **results}, indent=2))
 
 
 if __name__ == "__main__":

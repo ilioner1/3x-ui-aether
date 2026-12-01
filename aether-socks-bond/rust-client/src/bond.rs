@@ -136,7 +136,6 @@ struct StreamState {
     pending: BTreeMap<u32, Pending>,
     incoming: BTreeMap<u32, (u8, Bytes, Option<OwnedSemaphorePermit>)>,
     open: Option<bool>,
-    reset: bool,
     finished: bool,
 }
 
@@ -242,8 +241,9 @@ impl Session {
             let mut state = stream.state.lock().unwrap();
             match kind {
                 ACK if sequence <= state.sent => {
-                    let remainder = state.pending.split_off(&sequence);
-                    state.pending = remainder;
+                    while state.pending.first_key_value().is_some_and(|(&first, _)| first < sequence) {
+                        state.pending.pop_first();
+                    }
                     stream.upload.notify_one();
                 }
                 DATA | FIN if sequence < state.received => repeat = Some(state.received),
@@ -263,7 +263,6 @@ impl Session {
                     stream.open.notify_one();
                 }
                 RESET => {
-                    state.reset = true;
                     stream.reset.notify_one();
                 }
                 _ => {}
