@@ -27,6 +27,12 @@ fn main() -> ExitCode {
                 Path::new(database), Path::new(xray), Path::new(config), Path::new(destination),
             ).map(|()| println!("Verified upgrade candidate directory saved."))
         }
+        #[cfg(target_os = "linux")]
+        [command, database, xray, destination] if command == "stage-upgrade-from-sqlite" => {
+            migration::stage_upgrade_from_sqlite(
+                Path::new(database), Path::new(xray), Path::new(destination),
+            ).map(|()| println!("Verified database and generated Xray configuration saved."))
+        }
         [command, source, destination] if command == "stage-sqlite" => {
             migration::stage_sqlite(Path::new(source), Path::new(destination))
                 .map(|()| println!("Verified SQLite upgrade candidate saved."))
@@ -54,6 +60,8 @@ fn main() -> ExitCode {
             eprintln!("       xui-rust-panel run-xray-from-sqlite <xray> <aether> <aether-state> <private-runtime-dir> <database>");
             #[cfg(target_os = "linux")]
             eprintln!("       xui-rust-panel stage-upgrade <database> <xray> <exported-config> <new-directory>");
+            #[cfg(target_os = "linux")]
+            eprintln!("       xui-rust-panel stage-upgrade-from-sqlite <database> <xray> <new-directory>");
             eprintln!("       xui-rust-panel stage-sqlite <source-database> <new-candidate>");
             eprintln!("       xui-rust-panel compare-sqlite <before-copy> <after-copy>");
             eprintln!("       xui-rust-panel serve-subscriptions-preview <database-copy> <share-host>");

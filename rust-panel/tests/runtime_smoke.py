@@ -166,7 +166,13 @@ with socket.socket() as listener:
         subprocess.run([panel, "compare-sqlite", database, staged / "x-ui.db"], check=True, timeout=30)
         assert (staged / "xray-source.json").read_bytes() == original
         assert subprocess.run(stage, timeout=30).returncode != 0
-        args = [panel, "run-xray-from-sqlite", xray, aether, path / "aether-state", work, staged / "x-ui.db"]
+        from_db = path / "from-db"
+        subprocess.run([panel, "stage-upgrade-from-sqlite", database, xray, from_db], check=True, timeout=30)
+        subprocess.run([panel, "compare-sqlite", database, from_db / "x-ui.db"], check=True, timeout=30)
+        generated = json.loads((from_db / "xray-source.json").read_text(encoding="utf-8"))
+        assert generated["inbounds"][1]["tag"] == "legacy-vless"
+        assert generated["routing"]["rules"] == [template["routing"]["rules"][0]]
+        args = [panel, "run-xray-from-sqlite", xray, aether, path / "aether-state", work, from_db / "x-ui.db"]
         with subprocess.Popen(args) as runtime:
             try:
                 with wait_ready(runtime, port) as sock:

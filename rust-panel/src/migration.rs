@@ -74,6 +74,31 @@ pub fn stage_upgrade(
     exported_config: &Path,
     destination: &Path,
 ) -> Result<(), Box<dyn Error>> {
+    stage_upgrade_inner(source, xray_binary, destination, |_| {
+        Ok(std::fs::read(exported_config)?)
+    })
+}
+
+/// Stage a database snapshot and derive its Xray config from that exact snapshot.
+#[cfg(target_os = "linux")]
+pub fn stage_upgrade_from_sqlite(
+    source: &Path,
+    xray_binary: &Path,
+    destination: &Path,
+) -> Result<(), Box<dyn Error>> {
+    stage_upgrade_inner(source, xray_binary, destination, |database| {
+        let config = crate::runtime_config::from_sqlite(database)?;
+        Ok(serde_json::to_vec_pretty(&config)?)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn stage_upgrade_inner(
+    source: &Path,
+    xray_binary: &Path,
+    destination: &Path,
+    render: impl FnOnce(&Path) -> Result<Vec<u8>, Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
     use nix::fcntl::{renameat2, RenameFlags};
     use std::fs;
 
@@ -83,8 +108,9 @@ pub fn stage_upgrade(
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(candidate.path(), fs::Permissions::from_mode(0o700))?;
 
-    stage_sqlite(source, &candidate.path().join("x-ui.db"))?;
-    let raw = fs::read(exported_config)?;
+    let database = candidate.path().join("x-ui.db");
+    stage_sqlite(source, &database)?;
+    let raw = render(&database)?;
     let config = serde_json::from_slice(&raw)?;
     crate::xray::check(xray_binary, candidate.path(), "live", config)?;
     let buffer = NamedTempFile::new_in(candidate.path())?;
