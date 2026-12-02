@@ -349,7 +349,7 @@ export default function AdminsPage() {
           </Form.Item>
         </Form>
       </Modal>
-      <Modal
+      {!isLimitedOwner && <Modal
         open={group !== undefined}
         forceRender
         title={group ? 'Edit group' : 'Add group'}
@@ -373,7 +373,7 @@ export default function AdminsPage() {
             />
           </Form.Item>
         </Form>
-      </Modal>
+      </Modal>}
     </ConfigProvider>
   );
 }
