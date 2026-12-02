@@ -1,4 +1,4 @@
-import { isDelegatedPanel } from '@/lib/panel-access';
+import { isDelegatedPanel, isLimitedOwner } from '@/lib/panel-access';
 import { lazy } from 'react';
 import type { ComponentType } from 'react';
 import {
@@ -67,7 +67,9 @@ const ALL_PANEL_ROUTES: PanelRoute[] = [
   { path: '/sponsors', titleKey: 'menu.sponsors', icon: CrownOutlined, component: SponsorsPage },
 ];
 
-export const PANEL_ROUTES = isDelegatedPanel
+export const PANEL_ROUTES = isLimitedOwner
+  ? ALL_PANEL_ROUTES.filter(({ path }) => ['/', '/admins', '/admins-reports'].includes(path))
+  : isDelegatedPanel
   ? ALL_PANEL_ROUTES.filter(
       ({ path }) => path === '/' || path === '/inbounds' || path === '/clients',
     )

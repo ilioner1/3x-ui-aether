@@ -1,4 +1,4 @@
-import { isDelegatedPanel } from '@/lib/panel-access';
+import { isDelegatedPanel, isLimitedOwner } from '@/lib/panel-access';
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'TRACE']);
 const CSRF_TOKEN_PATH = '/csrf-token';
 
@@ -40,7 +40,7 @@ function readMetaToken(): string | null {
 async function fetchCsrfToken(): Promise<string | null> {
   try {
     const res = await fetch(
-      basePathPrefix + (isDelegatedPanel ? '/admin/api/csrf-token' : CSRF_TOKEN_PATH),
+      basePathPrefix + (isLimitedOwner ? '/owner/api/csrf-token' : isDelegatedPanel ? '/admin/api/csrf-token' : CSRF_TOKEN_PATH),
       {
         method: 'GET',
         credentials: 'same-origin',
@@ -149,7 +149,9 @@ async function performFetch(
   }
 
   const query = encodeForm(options.params);
-  const scopedUrl = isDelegatedPanel
+  const scopedUrl = isLimitedOwner
+    ? url.replace(/^\/panel\//u, '/owner/')
+    : isDelegatedPanel
     ? url
         .replace(/^\/panel\/(api\/|csrf-token(?=$))/u, '/admin/$1')
         .replace(/^\/admin\/csrf-token$/u, '/admin/api/csrf-token')
@@ -196,7 +198,7 @@ export async function httpRequest(
     if (!sessionExpired) {
       sessionExpired = true;
       window.location.replace(
-        isDelegatedPanel
+        isLimitedOwner ? `${basePathPrefix}/owner/` : isDelegatedPanel
           ? `${basePathPrefix}/admin/`
           : window.X_UI_BASE_PATH || basePathPrefix || '/',
       );

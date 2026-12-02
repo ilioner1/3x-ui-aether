@@ -1,4 +1,4 @@
-import { isDelegatedPanel } from '@/lib/panel-access';
+import { isDelegatedPanel, isLimitedOwner } from '@/lib/panel-access';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ComponentType, CSSProperties } from 'react';
 import { useLocation, useNavigate } from 'react-router';
@@ -196,7 +196,7 @@ export default function AppSidebar() {
         icon: route.icon,
         title: t(route.titleKey),
       })),
-      { key: LOGOUT_KEY, icon: LogoutOutlined, title: t('logout') },
+      ...(!isLimitedOwner ? [{ key: LOGOUT_KEY, icon: LogoutOutlined, title: t('logout') }] : []),
     ],
     [t],
   );

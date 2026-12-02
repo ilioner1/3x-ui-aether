@@ -35,8 +35,8 @@ pid=$(systemctl show -p MainPID --value "$unit")
 if [[ $(hash "$binary") == UPDATED_HASH ]]; then
  echo "Already installed. Credentials: $state/login"; exit
 fi
-[[ $(hash "$binary") == ORIGINAL_HASH || $(hash "$binary") == PREVIOUS_HASH ]] || { echo 'This update requires the published v3.11.0-aether.16 amd64 binary.' >&2; exit 1; }
-curl -fLSs --retry 3 https://github.com/ilioner1/3x-ui-aether/releases/download/v3.11.0-aether.16-owner.2/x-ui-linux-amd64.gz -o "$tmp/panel.gz"
+[[ $(hash "$binary") == ORIGINAL_HASH || $(hash "$binary") == PREVIOUS_HASH || $(hash "$binary") == VERSION_TWO_HASH ]] || { echo 'This update requires the published v3.11.0-aether.16 amd64 binary.' >&2; exit 1; }
+curl -fLSs --retry 3 https://github.com/ilioner1/3x-ui-aether/releases/download/v3.11.0-aether.16-owner.3/x-ui-linux-amd64.gz -o "$tmp/panel.gz"
 gzip -dc "$tmp/panel.gz" >"$tmp/panel"
 [[ $(hash "$tmp/panel") == UPDATED_HASH ]] || { echo 'New panel checksum mismatch.' >&2; exit 1; }
 chmod 755 "$tmp/panel"

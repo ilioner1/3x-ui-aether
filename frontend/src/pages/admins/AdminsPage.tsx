@@ -1,3 +1,4 @@
+import { isLimitedOwner } from '@/lib/panel-access';
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link, useLocation } from 'react-router';
@@ -237,7 +238,7 @@ export default function AdminsPage() {
                       key: 'actions',
                       render: (_, item) => (
                         <Space wrap>
-                          <Link to={`/admins-clients?admin=${item.id}`}>Clients</Link>
+                          {!isLimitedOwner && <Link to={`/admins-clients?admin=${item.id}`}>Clients</Link>}
                           {!reports && (
                             <Typography.Text
                               copyable={{
@@ -256,20 +257,20 @@ export default function AdminsPage() {
                           >
                             Edit
                           </Button>
-                          <Popconfirm
+                          {!isLimitedOwner && <Popconfirm
                             title="Reset admin traffic?"
                             description="The quota limit stays the same."
                             onConfirm={() => resetTraffic(item)}
                           >
                             <Button icon={<ReloadOutlined aria-hidden />}>Reset traffic</Button>
-                          </Popconfirm>
+                          </Popconfirm>}
                         </Space>
                       ),
                     },
                   ]}
                 />
               </Card>
-              {!reports && (
+              {!reports && !isLimitedOwner && (
                 <Card
                   title="Admin groups"
                   extra={
@@ -316,7 +317,7 @@ export default function AdminsPage() {
                   />
                 </Card>
               )}
-              {!reports && <SalesPlans />}
+              {!reports && !isLimitedOwner && <SalesPlans />}
             </Space>
           </Layout.Content>
         </Layout>

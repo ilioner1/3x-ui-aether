@@ -125,6 +125,7 @@ func serveDistPage(c *gin.Context, name string) {
 		logger.Warning("Unable to mint CSRF token for", name+":", err)
 		csrfToken = ""
 	}
+	if c.GetBool("restrictedOwner") { csrfToken = c.GetString("restrictedForm") }
 	csrfMeta := []byte(`<meta name="csrf-token" content="` + htmlpkg.EscapeString(csrfToken) + `">`)
 	basePathMeta := []byte(`<meta name="base-path" content="` + htmlpkg.EscapeString(basePath) + `">`)
 
@@ -142,7 +143,9 @@ func serveDistPage(c *gin.Context, name string) {
 	inject := []byte(script)
 	inject = append(inject, csrfMeta...)
 	inject = append(inject, basePathMeta...)
-	if c.GetBool("delegated_panel") {
+	if c.GetBool("restrictedOwner") {
+		inject = append(inject, []byte(`<meta name="x-ui-role" content="owner">`)...)
+	} else if c.GetBool("delegated_panel") {
 		inject = append(inject, []byte(`<meta name="x-ui-role" content="delegate">`)...)
 	} else {
 		inject = append(inject, pwaHeadInjection(basePath, name)...)

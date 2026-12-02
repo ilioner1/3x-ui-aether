@@ -465,6 +465,7 @@ func (a *delegatedController) saveAdmin(c *gin.Context) {
 
 func (a *delegatedController) finishAdminSave(c *gin.Context, message string) {
 	if c.GetBool("restrictedOwner") {
+		if isAjax(c) { pureJsonMsg(c, http.StatusOK, message == "", message); return }
 		if message != "" {
 			c.String(http.StatusBadRequest, "%s", message)
 			return
