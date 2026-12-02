@@ -469,7 +469,7 @@ func (a *delegatedController) finishAdminSave(c *gin.Context, message string) {
 			c.String(http.StatusBadRequest, "%s", message)
 			return
 		}
-		c.Redirect(http.StatusSeeOther, c.GetString("base_path")+"restricted-owner/")
+		c.Redirect(http.StatusSeeOther, c.GetString("base_path")+"owner/")
 		return
 	}
 	if isAjax(c) {

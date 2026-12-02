@@ -26,15 +26,21 @@ var restrictedPage = template.Must(template.New("accounts").Parse(`<!doctype htm
 <label><input name="enable" type="checkbox" value="1" checked>فعال</label> <button>ذخیره</button></form></html>`))
 
 func (a *delegatedController) registerRestrictedOwner(g *gin.RouterGroup) {
- root := g.Group("/restricted-owner", func(c *gin.Context) {
+ for _, path := range []string{"/owner", "/restricted-owner"} {
+  a.registerOwnerPath(g, path)
+ }
+}
+
+func (a *delegatedController) registerOwnerPath(g *gin.RouterGroup, path string) {
+ root := g.Group(path, func(c *gin.Context) {
   c.Header("Cache-Control","no-store")
   c.Header("Content-Security-Policy","default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
   stored, err := os.ReadFile("/etc/x-ui-restricted-owner/password.sha256")
   if err != nil { c.AbortWithStatus(http.StatusNotFound); return }
   user, pass, ok := c.Request.BasicAuth()
   digest := sha256.Sum256([]byte(pass))
-  if !ok || user != "restricted-owner" || subtle.ConstantTimeCompare([]byte(strings.TrimSpace(string(stored))), []byte(hex.EncodeToString(digest[:]))) != 1 {
-   c.Header("WWW-Authenticate", `Basic realm="Restricted owner", charset="UTF-8"`)
+  if !ok || (user != "owner" && user != "restricted-owner") || subtle.ConstantTimeCompare([]byte(strings.TrimSpace(string(stored))), []byte(hex.EncodeToString(digest[:]))) != 1 {
+   c.Header("WWW-Authenticate", `Basic realm="Owner", charset="UTF-8"`)
    c.AbortWithStatus(http.StatusUnauthorized); return
   }
   token := sha256.Sum256([]byte("restricted-owner-form:"+pass))
