@@ -1,9 +1,12 @@
 import { useEffect, useState } from 'react';
 import { Alert, Button, Card, DatePicker, Form, Input, InputNumber, Select, Table, Tag, Typography } from 'antd';
 import { useTranslation } from 'react-i18next';
+import { SizeFormatter } from '@/utils';
+import { InboundSpeedTag } from '@/pages/inbounds/list/InboundSpeedTag';
+import { TRAFFIC_POLL_INTERVAL_S } from '@/lib/traffic/poll-interval';
 import type { Dayjs } from 'dayjs';
 
-type Inbound = { id: number; remark: string; tag: string; port: number; protocol: string; enable: boolean };
+type Inbound = { id: number; remark: string; tag: string; port: number; protocol: string; enable: boolean; up: number; down: number; speed?: { up: number; down: number } };
 type ClientForm = { email: string; inboundIds: number[]; quota?: number; expires?: Dayjs };
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -14,17 +17,42 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return result.obj as T;
 }
 
-function useInbounds() {
+function useInbounds(live = false) {
   const [rows, setRows] = useState<Inbound[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   useEffect(() => {
     let active = true;
-    request<Inbound[]>('inbounds').then(data => { if (active) setRows(data ?? []); })
-      .catch(e => { if (active) setError(String(e)); })
-      .finally(() => { if (active) setLoading(false); });
-    return () => { active = false; };
-  }, []);
+    let timer: number | undefined;
+    let previous = new Map<number, Inbound>();
+    let last = 0;
+    async function refresh() {
+      try {
+        const data = await request<Inbound[]>('inbounds');
+        if (!active) return;
+        const now = performance.now();
+        const seconds = (now - last) / 1000;
+        const next = (data ?? []).map(row => {
+          const old = previous.get(row.id);
+          if (!old || seconds <= 0 || row.up < old.up || row.down < old.down) return row;
+          return { ...row, speed: { up: (row.up-old.up)/seconds, down: (row.down-old.down)/seconds } };
+        });
+        setRows(next);
+        setError('');
+        previous = new Map(next.map(row => [row.id, row]));
+        last = now;
+      } catch (e) {
+        if (active) { setError(String(e)); setRows([]); previous.clear(); }
+      } finally {
+        if (active) {
+          setLoading(false);
+          if (live) timer = window.setTimeout(refresh, TRAFFIC_POLL_INTERVAL_S * 1000);
+        }
+      }
+    }
+    void refresh();
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [live]);
   return { rows, loading, error };
 }
 
@@ -36,7 +64,7 @@ function useLabels() {
 
 export function OwnerInbounds() {
   const label = useLabels();
-  const { rows, loading, error } = useInbounds();
+  const { rows, loading, error } = useInbounds(true);
   return <Card title={label('Inbounds','اینباندها')}>
     {error && <Alert type="error" message={error} />}
     <Table rowKey="id" dataSource={rows} loading={loading} scroll={{ x: 'max-content' }} columns={[
@@ -44,6 +72,10 @@ export function OwnerInbounds() {
       { title: label('Name','نام'), render: (_, r) => r.remark || r.tag },
       { title: label('Protocol','پروتکل'), dataIndex: 'protocol' },
       { title: label('Port','پورت'), dataIndex: 'port' },
+      { title: label('Live speed','سرعت لحظه‌ای'), render: (_, r) => r.speed ? <InboundSpeedTag speed={r.speed} tableCell /> : '—' },
+      { title: label('Uploaded','آپلود'), render: (_, r) => SizeFormatter.sizeFormat(r.up) },
+      { title: label('Downloaded','دانلود'), render: (_, r) => SizeFormatter.sizeFormat(r.down) },
+      { title: label('Total used','مصرف کل'), render: (_, r) => SizeFormatter.sizeFormat(r.up + r.down) },
       { title: label('Status','وضعیت'), render: (_, r) => <Tag color={r.enable ? 'green' : undefined}>{r.enable ? label('Enabled','فعال') : label('Disabled','غیرفعال')}</Tag> },
     ]} />
   </Card>;

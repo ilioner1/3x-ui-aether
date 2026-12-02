@@ -1,4 +1,5 @@
 import { chromium } from 'playwright';
+import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 const browser = await chromium.launch({channel: 'chrome', headless: true});
 try {
@@ -23,6 +24,10 @@ try {
   await page.getByText('Admin Reports', {exact:true}).first().waitFor();
   await page.goto(base+'inbounds');
   await page.getByText('Fixture VLESS',{exact:true}).waitFor();
+  execFileSync('python3',['-c', "import os, sqlite3; db=sqlite3.connect(os.path.join(os.environ['XUI_DB_FOLDER'],'x-ui.db')); db.execute(\"update inbounds set up=1048576, down=2097152 where remark='Fixture VLESS'\"); db.commit()"]);
+  const row = page.getByRole('row').filter({hasText:'Fixture VLESS'});
+  await row.getByText('3.00 MB',{exact:true}).waitFor();
+  await row.getByText(/↑.*[1-9].*B\/s.*↓.*[1-9].*B\/s/).waitFor();
   assert.equal(await page.getByRole('button',{name:/add inbound|edit inbound|delete inbound/i}).count(),0);
   const api = base+'api/';
   const csrf = (await (await page.request.get(api+'csrf-token')).json()).obj;

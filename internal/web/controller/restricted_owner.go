@@ -72,8 +72,17 @@ func (a *delegatedController) registerOwnerPath(g *gin.RouterGroup, path string)
 }
 
 func (a *delegatedController) ownerInbounds(c *gin.Context) {
- var rows []service.InboundOption
- err := database.GetDB().Model(&model.Inbound{}).Select("id, remark, tag, protocol, port, enable").Order("id").Scan(&rows).Error
+ var rows []struct {
+  ID int `json:"id"`
+  Remark string `json:"remark"`
+  Tag string `json:"tag"`
+  Protocol string `json:"protocol"`
+  Port int `json:"port"`
+  Enable bool `json:"enable"`
+  Up int64 `json:"up"`
+  Down int64 `json:"down"`
+ }
+ err := database.GetDB().Model(&model.Inbound{}).Select("id, remark, tag, protocol, port, enable, up, down").Order("id").Scan(&rows).Error
  jsonObj(c, rows, err)
 }
 
