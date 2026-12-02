@@ -73,6 +73,7 @@ try {
   await login(master,'fixture-master','fixture-master-password');
   await master.locator('.ant-sidebar').waitFor();
   assert.equal(await master.locator('.vanilla-panel').count(),0);
+  await page.goto(base);
   await page.locator('.sidebar-account button:visible').click();
   await page.locator('.login-card').waitFor();
   assert.equal((await page.request.get(base+'api/inbounds')).status(),401);
