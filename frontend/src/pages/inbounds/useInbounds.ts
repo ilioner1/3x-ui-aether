@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 
-import { isDelegatedPanel } from '@/lib/panel-access';
+import { isDelegatedPanel, isLimitedOwner } from '@/lib/panel-access';
 import { HttpUtil } from '@/utils';
 import { parseMsg } from '@/utils/zodValidate';
 import { DBInbound, coerceInboundJsonField } from '@/models/dbinbound';
@@ -154,6 +154,7 @@ export function useInbounds() {
   const slimQuery = useQuery({
     queryKey: keys.inbounds.slim(),
     queryFn: fetchSlimInbounds,
+    refetchInterval: isLimitedOwner ? TRAFFIC_POLL_INTERVAL_S * 1000 : false,
     staleTime: Infinity,
   });
 
@@ -237,6 +238,25 @@ export function useInbounds() {
   useEffect(() => {
     inboundSpeedCache = { at: Date.now(), data: inboundSpeed };
   }, [inboundSpeed]);
+
+  const lastOwnerSample = useRef<{ at: number; rows: Map<number, { up: number; down: number }> } | null>(null);
+  useEffect(() => {
+    if (!isLimitedOwner || !slimQuery.data) return;
+    const at = slimQuery.dataUpdatedAt;
+    const before = lastOwnerSample.current;
+    const speeds: Record<number, InboundSpeedEntry> = {};
+    const rows = new Map<number, { up: number; down: number }>();
+    for (const row of slimQuery.data as { id: number; up: number; down: number }[]) {
+      rows.set(row.id, row);
+      const old = before?.rows.get(row.id);
+      if (before && old && at > before.at && row.up >= old.up && row.down >= old.down) {
+        const seconds = (at - before.at) / 1000;
+        speeds[row.id] = { up: (row.up - old.up) / seconds, down: (row.down - old.down) / seconds };
+      }
+    }
+    lastOwnerSample.current = { at, rows };
+    setInboundSpeed(speeds);
+  }, [slimQuery.data, slimQuery.dataUpdatedAt]);
 
   const [onlineClients, setOnlineClients] = useState<string[]>([]);
 

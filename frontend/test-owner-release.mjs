@@ -23,10 +23,11 @@ try {
   await page.goto(base+'admins-reports');
   await page.getByText('Admin Reports', {exact:true}).first().waitFor();
   await page.goto(base+'inbounds');
+  await page.locator('.inbounds-page .summary-card').waitFor();
   await page.getByText('Fixture VLESS',{exact:true}).waitFor();
   execFileSync('python3',['-c', "import os, sqlite3; db=sqlite3.connect(os.path.join(os.environ['XUI_DB_FOLDER'],'x-ui.db')); db.execute(\"update inbounds set up=1048576, down=2097152 where remark='Fixture VLESS'\"); db.commit()"]);
   const row = page.getByRole('row').filter({hasText:'Fixture VLESS'});
-  await row.getByText('3.00 MB',{exact:true}).waitFor();
+  await row.getByText(/3\.00 MB/).waitFor();
   await row.getByText(/↑.*[1-9].*B\/s.*↓.*[1-9].*B\/s/).waitFor();
   assert.equal(await page.getByRole('button',{name:/add inbound|edit inbound|delete inbound/i}).count(),0);
   const api = base+'api/';
@@ -36,11 +37,14 @@ try {
   }
   assert.equal((await page.request.post(api+'clients/add',{data:{email:'bad'}})).status(),403);
   await page.goto(base+'clients');
-  await page.getByLabel('Client name').fill('owner-client-test');
-  await page.getByRole('combobox').click();
-  await page.getByText('Fixture VLESS (vless:31842)',{exact:true}).last().click();
+  await page.locator('.clients-page .card-toolbar .ant-btn-primary').click();
+  const clientForm = page.getByRole('dialog');
+  await clientForm.locator('input.ant-input').first().fill('owner-client-test');
+  await clientForm.getByRole('combobox').first().click();
+  await page.getByText('Fixture VLESS',{exact:true}).last().click();
   await page.keyboard.press('Escape');
-  await page.getByLabel('Quota (GiB)').fill('2');
-  await page.getByRole('button',{name:'Create client'}).click();
-  await page.getByText('Client created · owner-client-test',{exact:true}).waitFor();
+  await clientForm.getByRole('spinbutton').fill('2');
+  const saved = page.waitForResponse(r => r.url().endsWith('/api/clients/add') && r.request().method()==='POST');
+  await clientForm.getByRole('button',{name:'Create',exact:true}).click();
+  assert.equal((await (await saved).json()).success,true);
 } finally { await browser.close(); }

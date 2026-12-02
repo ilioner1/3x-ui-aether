@@ -1,4 +1,4 @@
-import { isDelegatedPanel } from '@/lib/panel-access';
+import { isDelegatedPanel, isLimitedOwner } from '@/lib/panel-access';
 import { useCallback, useMemo, useState, type Key } from 'react';
 import { useLocation, useSearchParams } from 'react-router';
 import { useTranslation } from 'react-i18next';
@@ -328,7 +328,7 @@ export default function InboundList({
                         <span className="inbound-remark">{record.remark}</span>
                         <HostRemarksSuffix remarks={hostRemarksByInboundId.get(record.id) ?? []} />
                       </span>
-                      {!isDelegatedPanel && (
+                      {(!isDelegatedPanel || isLimitedOwner) && (
                         <div className="card-actions">
                           <Tooltip title={t('pages.inbounds.inboundInfo')}>
                             <InfoCircleOutlined
@@ -340,7 +340,7 @@ export default function InboundList({
                               onKeyDown={activateOnKey(() => setStatsRecord(record))}
                             />
                           </Tooltip>
-                          <Switch
+                          {!isDelegatedPanel && <><Switch
                             aria-label={t('pages.inbounds.enable')}
                             checked={record.enable}
                             size="small"
@@ -368,7 +368,7 @@ export default function InboundList({
                               icon={<MoreOutlined aria-hidden />}
                               aria-label={t('more')}
                             />
-                          </Dropdown>
+                          </Dropdown></>}
                         </div>
                       )}
                       {isDelegatedPanel && <Tag>{record.enable ? t('enable') : t('disabled')}</Tag>}
@@ -409,7 +409,7 @@ export default function InboundList({
 
       <InboundStatsModal
         open={isMobile && !!statsRecord}
-        record={statsRecord}
+        record={statsRecord ? dbInbounds.find(row => row.id === statsRecord.id) ?? statsRecord : null}
         hasActiveNode={hasActiveNode}
         nodesById={nodesById}
         clientCount={clientCount}

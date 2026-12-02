@@ -1,4 +1,4 @@
-import { isDelegatedPanel } from '@/lib/panel-access';
+import { isDelegatedPanel, isLimitedOwner } from '@/lib/panel-access';
 import { lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useLocation, useSearchParams } from 'react-router';
@@ -1356,7 +1356,7 @@ export default function ClientsPage() {
                 />
               ) : (
                 <Row gutter={[isMobile ? 8 : 16, isMobile ? 8 : 12]}>
-                  <Col span={24}>
+                  {!isLimitedOwner && <Col span={24}>
                     <Card size="small" hoverable className="summary-card">
                       <Row gutter={[16, 12]}>
                         <Col xs={12} sm={8} md={4}>
@@ -1418,13 +1418,9 @@ export default function ClientsPage() {
                         </Col>
                       </Row>
                     </Card>
-                  </Col>
-
+                  </Col>}
                   <Col span={24}>
-                    <Card
-                      size="small"
-                      hoverable
-                      title={
+                    <Card size="small" hoverable title={
                         <div className="card-toolbar">
                           {adminClients &&
                           selectedRowKeys.length === 0 ? null : selectedRowKeys.length === 0 ? (
@@ -1583,7 +1579,7 @@ export default function ClientsPage() {
                         </div>
                       }
                     >
-                      <div className={isMobile ? 'filter-bar mobile' : 'filter-bar'}>
+                      {!isLimitedOwner && <><div className={isMobile ? 'filter-bar mobile' : 'filter-bar'}>
                         <Input
                           value={searchKey}
                           onChange={(e) => setSearchKey(e.target.value)}
@@ -1958,6 +1954,7 @@ export default function ClientsPage() {
                           </div>
                         </Spin>
                       )}
+                    </>}
                     </Card>
                   </Col>
                 </Row>

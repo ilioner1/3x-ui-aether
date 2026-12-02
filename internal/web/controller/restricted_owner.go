@@ -45,6 +45,8 @@ func (a *delegatedController) registerOwnerPath(g *gin.RouterGroup, path string)
  root.GET("/inbounds", page)
  root.GET("/clients", page)
  root.GET("/api/inbounds", a.ownerInbounds)
+ root.GET("/api/inbounds/list/slim", a.ownerInbounds)
+ root.GET("/api/inbounds/options", a.ownerInbounds)
  root.GET("/admins", page)
  root.GET("/admins-reports", page)
  root.GET("/api/server/status", (&ServerController{}).status)
@@ -72,33 +74,38 @@ func (a *delegatedController) registerOwnerPath(g *gin.RouterGroup, path string)
 }
 
 func (a *delegatedController) ownerInbounds(c *gin.Context) {
- var rows []struct {
+ var rows = []struct {
   ID int `json:"id"`
   Remark string `json:"remark"`
   Tag string `json:"tag"`
   Protocol string `json:"protocol"`
   Port int `json:"port"`
   Enable bool `json:"enable"`
+  Total int64 `json:"total"`
   Up int64 `json:"up"`
   Down int64 `json:"down"`
- }
- err := database.GetDB().Model(&model.Inbound{}).Select("id, remark, tag, protocol, port, enable, up, down").Order("id").Scan(&rows).Error
+ }{}
+ err := database.GetDB().Model(&model.Inbound{}).Select("id, remark, tag, protocol, port, enable, up, down, total").Order("id").Scan(&rows).Error
  jsonObj(c, rows, err)
 }
 
 func (a *delegatedController) ownerCreateClient(c *gin.Context) {
  var body struct {
   Email string
+  Client *struct { Comment string; TotalGB int64; ExpiryTime int64; Enable bool }
   InboundIds []int
   TotalGB int64
   ExpiryTime int64
  }
- if err := c.ShouldBindJSON(&body); err != nil || len(body.InboundIds)==0 || len(body.InboundIds)>maxDelegatedInbounds ||
+ err := c.ShouldBindJSON(&body)
+ enabled := true
+ if body.Client != nil { body.Email=body.Client.Comment; body.TotalGB=body.Client.TotalGB; body.ExpiryTime=body.Client.ExpiryTime; enabled=body.Client.Enable }
+ if err != nil || len(body.InboundIds)==0 || len(body.InboundIds)>maxDelegatedInbounds ||
   len(strings.TrimSpace(body.Email))==0 || len(body.Email)>128 || body.TotalGB<0 || body.TotalGB>maxDelegatedClientQuota || body.ExpiryTime<0 || body.ExpiryTime>maxDelegatedExpiry {
   pureJsonMsg(c,400,false,"Invalid client name, inbound selection, quota or expiry.")
   return
  }
- client := model.Client{Email:strings.TrimSpace(body.Email),Enable:true,SubID:uuid.NewString(),TotalGB:body.TotalGB,ExpiryTime:body.ExpiryTime}
+ client := model.Client{Email:strings.TrimSpace(body.Email),Enable:enabled,SubID:uuid.NewString(),TotalGB:body.TotalGB,ExpiryTime:body.ExpiryTime}
  payload := service.ClientCreatePayload{Client:client,InboundIds:body.InboundIds}
  restart,err := a.clients.Create(&a.inbounds,&payload)
  if restart { a.xray.SetToNeedRestart() }

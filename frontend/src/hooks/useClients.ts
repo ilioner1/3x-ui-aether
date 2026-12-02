@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 
-import { isDelegatedPanel } from '@/lib/panel-access';
+import { isDelegatedPanel, isLimitedOwner } from '@/lib/panel-access';
 import { HttpUtil, Msg } from '@/utils';
 import { parseMsg } from '@/utils/zodValidate';
 import { keys } from '@/api/queryKeys';
@@ -229,7 +229,7 @@ export function useClients(options: UseClientsOptions = {}) {
     ],
     queryFn: () =>
       fetchClientPage(query ?? DEFAULT_QUERY, options.ownerScope, options.ownerAdminId),
-    enabled: withList && query !== null,
+    enabled: withList && !isLimitedOwner && query !== null,
     staleTime: Infinity,
     // List is sorted/paged server-side, so the WS patch can't add new or
     // re-sort rows; poll the current page to keep it live (pauses when hidden).
@@ -267,8 +267,9 @@ export function useClients(options: UseClientsOptions = {}) {
   const total = listQuery.data?.total ?? 0;
   const filtered = listQuery.data?.filtered ?? 0;
   const allGroups = listQuery.data?.groups ?? [];
-  const fetched = listQuery.data !== undefined || listQuery.isError;
-  const fetchError = listQuery.error ? (listQuery.error as Error).message : '';
+  const activeQuery = isLimitedOwner ? inboundOptionsQuery : listQuery;
+  const fetched = activeQuery.data !== undefined || activeQuery.isError;
+  const fetchError = activeQuery.error ? (activeQuery.error as Error).message : '';
   // isFetching is deliberately NOT read here. Touching it makes it a tracked
   // property, so the 5s refetchInterval notifies twice per cycle — two whole
   // page renders even when structural sharing leaves the data identical, and
