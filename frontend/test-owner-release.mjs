@@ -12,7 +12,7 @@ try {
     await p.locator('.login-form button[type=submit]').click();
   }
   await login(page,'owner',process.env.OWNER_PASS);
-  await page.locator('.vanilla-panel .sidebar-nav').waitFor();
+  await page.locator('.vanilla-panel aside .sidebar-nav').waitFor();
   await page.locator('.metric-grid').waitFor();
   for (const action of ['setting/apiTokens/create','inbounds/add','xray/update']) {
     assert.ok([401,403,404,302,307].includes((await page.request.post(new URL('../panel/api/'+action,base).href,{maxRedirects:0,data:{}})).status()));
@@ -59,7 +59,7 @@ try {
   const delegate = await browser.newPage();
   await delegate.goto(new URL('../admin/',base).href);
   await login(delegate,'browser-owner-test','browser-fixture-password');
-  await delegate.locator('.vanilla-panel .sidebar-nav').waitFor();
+  await delegate.locator('.vanilla-panel aside .sidebar-nav').waitFor();
   await delegate.setViewportSize({width:390,height:844});
   await delegate.locator('.mobile-menu').click();
   await delegate.locator('dialog[open] .sidebar-nav a[href$="/inbounds"]').click();
