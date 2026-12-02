@@ -66,8 +66,8 @@ func (a *delegatedController) registerOwnerPath(g *gin.RouterGroup, path string)
    c.Set("restrictedForm",token);return
   }
   if c.Request.Method=="GET" {
-   switch c.FullPath()[strings.LastIndex(c.FullPath(),"/")+1:] {
-   case "", "clients","inbounds","admins","admins-reports":
+   switch strings.TrimPrefix(c.FullPath(),public.BasePath()) {
+   case "/", "/clients","/inbounds","/admins","/admins-reports":
     serveDistPage(c,"login.html");c.Abort();return
    }
   }
