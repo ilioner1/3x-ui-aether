@@ -19,7 +19,11 @@ try {
   }
   await page.goto(base + 'admins');
   await page.getByText('Add admin', {exact: true}).first().waitFor();
-  await page.getByRole('button',{name:'Add admin'}).click();
+  const add=page.getByRole('button',{name:'Add admin'});
+  await add.click({timeout:8000}).catch(async e=>{
+    console.log(await page.locator('.app-shell, aside.sidebar,.workspace,.workspace .content,.groups-page,.content-shell,.ant-card-head-extra').evaluateAll(nodes=>nodes.map(el=>[el.className,el.getBoundingClientRect().toJSON(),getComputedStyle(el).position,getComputedStyle(el).display,getComputedStyle(el).gridTemplateColumns])));
+    throw e;
+  });
   const dialog = page.getByRole('dialog');
   await dialog.getByLabel('Username').fill('browser-owner-test');
   await dialog.getByLabel('Password').fill('browser-fixture-password');

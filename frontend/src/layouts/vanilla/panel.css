@@ -7,3 +7,13 @@
 .vanilla-panel .content :is(.ant-statistic-title,.ant-typography-secondary) { color:var(--muted); }
 .vanilla-panel .content .ant-btn-primary { background:var(--action); color:var(--action-text); border-color:var(--action); border-radius:var(--button-radius); }
 .vanilla-panel .content :is(.ant-input,.ant-input-affix-wrapper,.ant-select-selector) { background:var(--surface); color:var(--text); border-color:var(--border); }
+
+@media (min-width:768px) {
+  .vanilla-panel.app-shell { display:grid; grid-template-columns:232px minmax(0,1fr); align-items:start; }
+  .vanilla-panel > .sidebar { grid-column:1; grid-row:1; width:232px; max-width:100%; overflow-x:hidden; }
+  .vanilla-panel > .workspace { grid-column:2; grid-row:1; min-width:0; width:100%; position:relative; }
+}
+@media (max-width:767px) {
+  .vanilla-panel.app-shell { display:block; }
+  .vanilla-panel > .sidebar { display:none; }
+}
