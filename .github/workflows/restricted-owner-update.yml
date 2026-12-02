@@ -47,16 +47,28 @@ jobs:
             case "$code" in 401|403|404|307|302) ;; *) echo "Unexpected status $code on $action"; exit 1;; esac
           done
           python3 -c "import os,sqlite3; db=sqlite3.connect(os.path.join(os.environ['XUI_DB_FOLDER'],'x-ui.db')); db.execute(\"INSERT INTO delegated_groups (name) VALUES ('Fixture group')\"); db.commit()"
+          python3 - <<'PY'
+          import sqlite3,os
+          with sqlite3.connect(os.path.join(os.environ['XUI_DB_FOLDER'],'x-ui.db')) as db:
+              db.execute("INSERT INTO inbounds (remark,enable,listen,port,protocol,tag,settings,stream_settings,sniffing) VALUES (?,?,?,?,?,?,?,?,?)", ('Fixture VLESS',1,'127.0.0.1',31842,'vless','inbound-31842','{"clients":[],"decryption":"none"}','{"network":"tcp","security":"none"}','{}'))
+          PY
           OWNER_PASS="$password" node "$GITHUB_WORKSPACE/frontend/test-owner-release.mjs"
+          python3 - <<'PY'
+          import sqlite3,os
+          with sqlite3.connect(os.path.join(os.environ['XUI_DB_FOLDER'],'x-ui.db')) as db:
+              assert db.execute("select total_gb from clients where email='owner-client-test'").fetchone()==(2*1024**3,)
+          PY
           gzip -c new-panel >x-ui-linux-amd64.gz
           curl -fsSL --retry 3 https://github.com/ilioner1/3x-ui-aether/releases/download/v3.11.0-aether.16-owner.1/x-ui-linux-amd64.gz -o previous.gz
           previous=$(gzip -dc previous.gz | sha256sum | cut -d' ' -f1)
           curl -fsSL --retry 3 https://github.com/ilioner1/3x-ui-aether/releases/download/v3.11.0-aether.16-owner.2/x-ui-linux-amd64.gz -o two.gz
           two=$(gzip -dc two.gz | sha256sum | cut -d' ' -f1)
-          sed -e "s/VERSION_TWO_HASH/$two/g" -e "s/PREVIOUS_HASH/$previous/g" -e "s/ORIGINAL_HASH/$(sha256sum x-ui/x-ui | cut -d' ' -f1)/g" -e "s/UPDATED_HASH/$(sha256sum new-panel | cut -d' ' -f1)/g" "$GITHUB_WORKSPACE/scripts/update-restricted-owner.sh" > update-restricted-owner.sh
+          curl -fsSL --retry 3 https://github.com/ilioner1/3x-ui-aether/releases/download/v3.11.0-aether.16-owner.3/x-ui-linux-amd64.gz -o three.gz
+          three=$(gzip -dc three.gz | sha256sum | cut -d' ' -f1)
+          sed -e "s/VERSION_THREE_HASH/$three/g" -e "s/VERSION_TWO_HASH/$two/g" -e "s/PREVIOUS_HASH/$previous/g" -e "s/ORIGINAL_HASH/$(sha256sum x-ui/x-ui | cut -d' ' -f1)/g" -e "s/UPDATED_HASH/$(sha256sum new-panel | cut -d' ' -f1)/g" "$GITHUB_WORKSPACE/scripts/update-restricted-owner.sh" > update-restricted-owner.sh
           bash -n update-restricted-owner.sh
       - name: Publish opt-in live update
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create v3.11.0-aether.16-owner.3 "$RUNNER_TEMP/x-ui-linux-amd64.gz" "$RUNNER_TEMP/update-restricted-owner.sh" --target "$GITHUB_SHA" --prerelease --latest=false --title "Restricted owner update for v3.11.0-aether.16 (Linux amd64)" --notes "Updates the existing Go service executable and keeps the existing database and runtime binaries. Open owner/ under the current panel URL. Restore with sudo /etc/x-ui-restricted-owner/switch rollback."
+          gh release create v3.11.0-aether.16-owner.4 "$RUNNER_TEMP/x-ui-linux-amd64.gz" "$RUNNER_TEMP/update-restricted-owner.sh" --target "$GITHUB_SHA" --prerelease --latest=false --title "Restricted owner update for v3.11.0-aether.16 (Linux amd64)" --notes "Updates the existing Go service executable and keeps the existing database and runtime binaries. Open owner/ under the current panel URL. Restore with sudo /etc/x-ui-restricted-owner/switch rollback."

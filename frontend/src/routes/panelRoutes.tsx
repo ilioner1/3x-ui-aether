@@ -19,6 +19,8 @@ import {
 } from '@ant-design/icons';
 
 const IndexPage = lazy(() => import('@/pages/index/IndexPage'));
+const OwnerClients = lazy(() => import('@/pages/owner/OwnerWorkspace').then(m => ({ default: m.OwnerClients })));
+const OwnerInbounds = lazy(() => import('@/pages/owner/OwnerWorkspace').then(m => ({ default: m.OwnerInbounds })));
 const InboundsPage = lazy(() => import('@/pages/inbounds/InboundsPage'));
 const ClientsPage = lazy(() => import('@/pages/clients/ClientsPage'));
 const AdminsPage = lazy(() => import('@/pages/admins/AdminsPage'));
@@ -41,8 +43,8 @@ export interface PanelRoute {
 // page cannot go missing from one of them.
 const ALL_PANEL_ROUTES: PanelRoute[] = [
   { path: '/', titleKey: 'menu.dashboard', icon: DashboardOutlined, component: IndexPage },
-  { path: '/inbounds', titleKey: 'menu.inbounds', icon: ImportOutlined, component: InboundsPage },
-  { path: '/clients', titleKey: 'menu.clients', icon: TeamOutlined, component: ClientsPage },
+  { path: '/inbounds', titleKey: 'menu.inbounds', icon: ImportOutlined, component: isLimitedOwner ? OwnerInbounds : InboundsPage },
+  { path: '/clients', titleKey: 'menu.clients', icon: TeamOutlined, component: isLimitedOwner ? OwnerClients : ClientsPage },
   { path: '/admins', titleKey: 'menu.admins', icon: SafetyOutlined, component: AdminsPage },
   {
     path: '/admins-clients',
@@ -68,7 +70,7 @@ const ALL_PANEL_ROUTES: PanelRoute[] = [
 ];
 
 export const PANEL_ROUTES = isLimitedOwner
-  ? ALL_PANEL_ROUTES.filter(({ path }) => ['/', '/admins', '/admins-reports'].includes(path))
+  ? ALL_PANEL_ROUTES.filter(({ path }) => ['/', '/inbounds', '/clients', '/admins', '/admins-reports'].includes(path))
   : isDelegatedPanel
   ? ALL_PANEL_ROUTES.filter(
       ({ path }) => path === '/' || path === '/inbounds' || path === '/clients',

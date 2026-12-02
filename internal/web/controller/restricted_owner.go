@@ -8,6 +8,8 @@ import (
  "os"
  "strings"
 
+ "github.com/google/uuid"
+ "github.com/mhsanaei/3x-ui/v3/internal/web/service"
  "github.com/gin-gonic/gin"
  "github.com/mhsanaei/3x-ui/v3/internal/database"
  "github.com/mhsanaei/3x-ui/v3/internal/database/model"
@@ -40,6 +42,9 @@ func (a *delegatedController) registerOwnerPath(g *gin.RouterGroup, path string)
   serveDistPage(c,"index.html")
  }
  root.GET("/", page)
+ root.GET("/inbounds", page)
+ root.GET("/clients", page)
+ root.GET("/api/inbounds", a.ownerInbounds)
  root.GET("/admins", page)
  root.GET("/admins-reports", page)
  root.GET("/api/server/status", (&ServerController{}).status)
@@ -53,14 +58,43 @@ func (a *delegatedController) registerOwnerPath(g *gin.RouterGroup, path string)
    db.Select("id, name").Order("id").Find(&groups).Error != nil { c.AbortWithStatus(500); return }
   jsonObj(c,gin.H{"accounts":admins,"groups":groups},nil)
  })
- save := func(c *gin.Context) {
+ csrf := func(c *gin.Context) {
   token := c.GetHeader("X-CSRF-Token")
   if token == "" { token = c.PostForm("csrf") }
   if subtle.ConstantTimeCompare([]byte(token),[]byte(c.GetString("restrictedForm"))) != 1 {
    c.AbortWithStatus(http.StatusForbidden); return
   }
-  a.saveAdmin(c)
+  c.Next()
  }
- root.POST("/account",middleware.MaxBodyBytes(16<<10),save)
- root.POST("/delegated-admins/account",middleware.MaxBodyBytes(16<<10),save)
+ root.POST("/account",middleware.MaxBodyBytes(16<<10),csrf,a.saveAdmin)
+ root.POST("/delegated-admins/account",middleware.MaxBodyBytes(16<<10),csrf,a.saveAdmin)
+ root.POST("/api/clients/add",middleware.MaxBodyBytes(16<<10),csrf,a.ownerCreateClient)
+}
+
+func (a *delegatedController) ownerInbounds(c *gin.Context) {
+ var rows []service.InboundOption
+ err := database.GetDB().Model(&model.Inbound{}).Select("id, remark, tag, protocol, port, enable").Order("id").Scan(&rows).Error
+ jsonObj(c, rows, err)
+}
+
+func (a *delegatedController) ownerCreateClient(c *gin.Context) {
+ var body struct {
+  Email string
+  InboundIds []int
+  TotalGB int64
+  ExpiryTime int64
+ }
+ if err := c.ShouldBindJSON(&body); err != nil || len(body.InboundIds)==0 || len(body.InboundIds)>maxDelegatedInbounds ||
+  len(strings.TrimSpace(body.Email))==0 || len(body.Email)>128 || body.TotalGB<0 || body.TotalGB>maxDelegatedClientQuota || body.ExpiryTime<0 || body.ExpiryTime>maxDelegatedExpiry {
+  pureJsonMsg(c,400,false,"Invalid client name, inbound selection, quota or expiry.")
+  return
+ }
+ client := model.Client{Email:strings.TrimSpace(body.Email),Enable:true,SubID:uuid.NewString(),TotalGB:body.TotalGB,ExpiryTime:body.ExpiryTime}
+ payload := service.ClientCreatePayload{Client:client,InboundIds:body.InboundIds}
+ restart,err := a.clients.Create(&a.inbounds,&payload)
+ if restart { a.xray.SetToNeedRestart() }
+ if err!=nil { jsonObj(c,nil,err); return }
+ uri,_ := (&service.SettingService{}).StandardSubscriptionURI(c.Request.Host)
+ if uri!="" { uri+=client.SubID }
+ jsonObj(c,gin.H{"subscriptionUrl":uri},nil)
 }
