@@ -125,7 +125,7 @@ func serveDistPage(c *gin.Context, name string) {
 		logger.Warning("Unable to mint CSRF token for", name+":", err)
 		csrfToken = ""
 	}
-	if c.GetBool("restrictedOwner") { csrfToken = c.GetString("restrictedForm") }
+	if token := c.GetString("restrictedForm"); token != "" { csrfToken = token }
 	csrfMeta := []byte(`<meta name="csrf-token" content="` + htmlpkg.EscapeString(csrfToken) + `">`)
 	basePathMeta := []byte(`<meta name="base-path" content="` + htmlpkg.EscapeString(basePath) + `">`)
 

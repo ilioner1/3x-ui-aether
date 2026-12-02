@@ -1,4 +1,4 @@
-import { isDelegatedPanel } from '@/lib/panel-access';
+import { isDelegatedPanel, isLimitedOwner } from '@/lib/panel-access';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
@@ -54,7 +54,7 @@ export default function LoginPage() {
   const [headlineIndex, setHeadlineIndex] = useState(0);
   const methods = useForm<LoginForm>({
     defaultValues: {
-      username: isDelegatedPanel
+      username: isLimitedOwner ? "owner" : isDelegatedPanel
         ? (new URLSearchParams(window.location.search).get('account')?.slice(0, 64) ?? '')
         : '',
       password: '',
@@ -89,9 +89,9 @@ export default function LoginPage() {
   const onSubmit = useCallback(async (values: LoginForm) => {
     setSubmitting(true);
     try {
-      const msg = await HttpUtil.post(isDelegatedPanel ? '/admin/login' : '/login', values);
+      const msg = await HttpUtil.post(isLimitedOwner ? '/owner/login' : isDelegatedPanel ? '/admin/login' : '/login', values);
       if (msg.success)
-        window.location.href = basePath + (isDelegatedPanel ? 'admin/panel/' : 'panel/');
+        window.location.href = basePath + (isLimitedOwner ? 'owner/' : isDelegatedPanel ? 'admin/panel/' : 'panel/');
     } finally {
       setSubmitting(false);
     }

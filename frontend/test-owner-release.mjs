@@ -3,11 +3,20 @@ import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 const browser = await chromium.launch({channel: 'chrome', headless: true});
 try {
-  const page = await browser.newPage({httpCredentials: {username: 'owner', password: process.env.OWNER_PASS}});
+  const page = await browser.newPage();
   const base = 'http://127.0.0.1:18539/existing/owner/';
   await page.goto(base);
-  await page.locator('.ant-sidebar').waitFor();
-  await page.locator('.panel-topbar').waitFor();
+  async function login(p,username,password) {
+    await p.locator('.login-card input[autocomplete="username"]').fill(username);
+    await p.locator('input[autocomplete="current-password"]').fill(password);
+    await p.locator('.login-form button[type=submit]').click();
+  }
+  await login(page,'owner',process.env.OWNER_PASS);
+  await page.locator('.vanilla-panel .sidebar-nav').waitFor();
+  await page.locator('.metric-grid').waitFor();
+  for (const action of ['setting/apiTokens/create','inbounds/add','xray/update']) {
+    assert.ok([401,403,404,302,307].includes((await page.request.post(new URL('../panel/api/'+action,base).href,{maxRedirects:0,data:{}})).status()));
+  }
   await page.goto(base + 'admins');
   await page.getByText('Add admin', {exact: true}).first().waitFor();
   await page.getByRole('button',{name:'Add admin'}).click();
@@ -47,4 +56,20 @@ try {
   const saved = page.waitForResponse(r => r.url().endsWith('/api/clients/add') && r.request().method()==='POST');
   await clientForm.getByRole('button',{name:'Create',exact:true}).click();
   assert.equal((await (await saved).json()).success,true);
+  const delegate = await browser.newPage();
+  await delegate.goto(new URL('../admin/',base).href);
+  await login(delegate,'browser-owner-test','browser-fixture-password');
+  await delegate.locator('.vanilla-panel .sidebar-nav').waitFor();
+  await delegate.setViewportSize({width:390,height:844});
+  await delegate.locator('.mobile-menu').click();
+  await delegate.locator('dialog[open] .sidebar-nav a[href$="/inbounds"]').click();
+  await delegate.locator('.inbounds-page .summary-card').waitFor();
+  const master = await browser.newPage();
+  await master.goto(new URL('../',base).href);
+  await login(master,'fixture-master','fixture-master-password');
+  await master.locator('.ant-sidebar').waitFor();
+  assert.equal(await master.locator('.vanilla-panel').count(),0);
+  await page.locator('.sidebar-account button:visible').click();
+  await page.locator('.login-card').waitFor();
+  assert.equal((await page.request.get(base+'api/inbounds')).status(),401);
 } finally { await browser.close(); }

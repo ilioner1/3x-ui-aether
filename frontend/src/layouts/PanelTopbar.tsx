@@ -11,6 +11,10 @@ import { isDelegatedPanel } from '@/lib/panel-access';
 import { PANEL_TITLE_KEYS } from '@/routes/panelRoutes';
 
 export default function PanelTopbar() {
+  return isDelegatedPanel ? null : <MasterPanelTopbar />;
+}
+
+function MasterPanelTopbar() {
   const { pathname } = useLocation();
   const { t } = useTranslation();
   const { isDark, toggleTheme } = useTheme();

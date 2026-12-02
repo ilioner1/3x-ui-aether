@@ -1,0 +1,9 @@
+.vanilla-panel { background:var(--app); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif; }
+.vanilla-panel .sidebar-account .icon-button { margin-inline-start:auto; }
+.vanilla-panel .content :is(.ant-layout,.content-shell,.content-area) { background:transparent; min-height:0; margin:0; width:100%; padding:0; }
+.vanilla-panel .content :is(.ant-card,.ov-health,.ov-vitals,.ov-mid) { background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:var(--radius); box-shadow:var(--shadow); }
+.vanilla-panel .content :is(.ant-table,.ant-table-tbody>tr>td,.ant-statistic-content,.ant-card-head,.ant-card-head-title) { color:var(--text); background:var(--surface); border-color:var(--line); }
+.vanilla-panel .content .ant-table-thead>tr>th { color:var(--muted); background:var(--secondary); border-color:var(--border); }
+.vanilla-panel .content :is(.ant-statistic-title,.ant-typography-secondary) { color:var(--muted); }
+.vanilla-panel .content .ant-btn-primary { background:var(--action); color:var(--action-text); border-color:var(--action); border-radius:var(--button-radius); }
+.vanilla-panel .content :is(.ant-input,.ant-input-affix-wrapper,.ant-select-selector) { background:var(--surface); color:var(--text); border-color:var(--border); }

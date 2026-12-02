@@ -232,7 +232,16 @@ export default function IndexPage() {
 
                   <hr className="ov-rule" />
 
-                  <div className="ov-vitals">
+                  {isDelegatedPanel ? (
+                    <section className="metric-grid">
+                      {[
+                        {label:t('pages.index.cpu'), icon:<DashboardOutlined/>, value:status.cpu.percent, detail:CPUFormatter.cpuCoreFormat(status.cpuCores)},
+                        {label:t('pages.index.memory'), icon:<DatabaseOutlined/>, value:status.mem.percent, detail:SizeFormatter.sizeFormat(status.mem.current)},
+                        {label:t('pages.index.swap'), icon:<SwapOutlined/>, value:status.swap.percent, detail:SizeFormatter.sizeFormat(status.swap.current)},
+                        {label:t('pages.index.storage'), icon:<HddOutlined/>, value:status.disk.percent, detail:SizeFormatter.sizeFormat(status.disk.current)},
+                      ].map(metric => <article className="surface metric-card" key={metric.label}><span className="metric-icon">{metric.icon}</span><div className="metric-copy"><h3>{metric.label}</h3><strong>{Math.round(metric.value)}%</strong><span className="metric-detail">{metric.detail}</span></div></article>)}
+                    </section>
+                  ) : <div className="ov-vitals">
                     <VitalTile
                       icon={<DashboardOutlined aria-hidden />}
                       label={t('pages.index.cpu')}
@@ -283,8 +292,7 @@ export default function IndexPage() {
                       data={history.series.diskUsage}
                       isMobile={isMobile}
                     />
-                  </div>
-
+                  </div>}
                   <div className="ov-mid">
                     <ThroughputCard
                       status={status}

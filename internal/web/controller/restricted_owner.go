@@ -8,6 +8,8 @@ import (
  "os"
  "strings"
 
+ "crypto/rand"
+ "github.com/gorilla/securecookie"
  "github.com/google/uuid"
  "github.com/mhsanaei/3x-ui/v3/internal/web/service"
  "github.com/gin-gonic/gin"
@@ -23,19 +25,53 @@ func (a *delegatedController) registerRestrictedOwner(g *gin.RouterGroup) {
 }
 
 func (a *delegatedController) registerOwnerPath(g *gin.RouterGroup, path string) {
- root := g.Group(path, func(c *gin.Context) {
+ const cookieName = "xui_owner"
+ const lifetime = 8*60*60
+ cookiePath := func(c *gin.Context) string { return c.GetString("base_path")+"owner/" }
+ public := g.Group(path, func(c *gin.Context) {
   c.Header("Cache-Control","no-store")
-  stored, err := os.ReadFile("/etc/x-ui-restricted-owner/password.sha256")
-  if err != nil { c.AbortWithStatus(http.StatusNotFound); return }
-  user, pass, ok := c.Request.BasicAuth()
-  digest := sha256.Sum256([]byte(pass))
-  if !ok || (user != "owner" && user != "restricted-owner") || subtle.ConstantTimeCompare([]byte(strings.TrimSpace(string(stored))), []byte(hex.EncodeToString(digest[:]))) != 1 {
-   c.Header("WWW-Authenticate", `Basic realm="Owner", charset="UTF-8"`)
-   c.AbortWithStatus(http.StatusUnauthorized); return
-  }
-  token := sha256.Sum256([]byte("restricted-owner-form:"+pass))
-  c.Set("restrictedForm",hex.EncodeToString(token[:]))
   c.Set("restrictedOwner",true)
+  key,err:=os.ReadFile("/etc/x-ui-restricted-owner/password.sha256")
+  digest,errDecode:=hex.DecodeString(strings.TrimSpace(string(key)))
+  if err!=nil || errDecode!=nil || len(digest)!=sha256.Size { c.AbortWithStatus(404); return }
+  c.Set("ownerDigest",digest)
+ })
+ codec := func(c *gin.Context) *securecookie.SecureCookie {
+  key:=sha256.Sum256(append([]byte("owner-session-v1:"),c.MustGet("ownerDigest").([]byte)...))
+  return securecookie.New(key[:],nil).MaxAge(lifetime)
+ }
+ public.POST("/login",middleware.MaxBodyBytes(16<<10),middleware.CSRFMiddleware(getRemoteIp),func(c *gin.Context){
+  remote:=getRemoteIp(c)
+  username:=c.PostForm("username")
+  if _,allowed:=defaultLoginLimiter.allow(remote,"restricted-owner");!allowed {pureJsonMsg(c,429,false,"Too many login attempts");return}
+  password:=sha256.Sum256([]byte(c.PostForm("password")))
+  if (username!="owner" && username!="restricted-owner") || subtle.ConstantTimeCompare(password[:],c.MustGet("ownerDigest").([]byte))!=1 {
+   defaultLoginLimiter.registerFailure(remote,"restricted-owner")
+   pureJsonMsg(c,200,false,I18nWeb(c,"pages.login.toasts.wrongUsernameOrPassword"));return
+  }
+  var nonce [32]byte
+  if _,err:=rand.Read(nonce[:]);err!=nil {c.AbortWithStatus(500);return}
+  value,err:=codec(c).Encode(cookieName,hex.EncodeToString(nonce[:]))
+  if err!=nil {c.AbortWithStatus(500);return}
+  defaultLoginLimiter.registerSuccess(remote,"restricted-owner")
+  c.SetSameSite(http.SameSiteStrictMode)
+  c.SetCookie(cookieName,value,lifetime,cookiePath(c),"",c.Request.TLS!=nil,true)
+  jsonObj(c,nil,nil)
+ })
+ root:=public.Group("",func(c *gin.Context){
+  if path!="/owner" && c.Request.Method=="GET" {c.Redirect(302,cookiePath(c));c.Abort();return}
+  value,err:=c.Cookie(cookieName)
+  var token string
+  if err==nil && codec(c).Decode(cookieName,value,&token)==nil && len(token)==64 {
+   c.Set("restrictedForm",token);return
+  }
+  if c.Request.Method=="GET" {
+   switch c.FullPath()[strings.LastIndex(c.FullPath(),"/")+1:] {
+   case "", "clients","inbounds","admins","admins-reports":
+    serveDistPage(c,"login.html");c.Abort();return
+   }
+  }
+  c.AbortWithStatus(http.StatusUnauthorized)
  })
  page := func(c *gin.Context) {
   if path != "/owner" { c.Redirect(http.StatusTemporaryRedirect, c.GetString("base_path")+"owner/"); return }
@@ -68,6 +104,10 @@ func (a *delegatedController) registerOwnerPath(g *gin.RouterGroup, path string)
   }
   c.Next()
  }
+ root.POST("/logout",csrf,func(c *gin.Context){
+  c.SetCookie(cookieName,"",-1,cookiePath(c),"",c.Request.TLS!=nil,true)
+  jsonObj(c,nil,nil)
+ })
  root.POST("/account",middleware.MaxBodyBytes(16<<10),csrf,a.saveAdmin)
  root.POST("/delegated-admins/account",middleware.MaxBodyBytes(16<<10),csrf,a.saveAdmin)
  root.POST("/api/clients/add",middleware.MaxBodyBytes(16<<10),csrf,a.ownerCreateClient)

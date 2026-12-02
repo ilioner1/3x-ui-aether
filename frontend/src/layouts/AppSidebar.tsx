@@ -148,6 +148,10 @@ function saveSidebarPinned(pinned: boolean) {
 }
 
 export default function AppSidebar() {
+  return isDelegatedPanel ? null : <MasterAppSidebar />;
+}
+
+function MasterAppSidebar() {
   const { t } = useTranslation();
   const { isDark, isUltra, toggleTheme, toggleUltra } = useTheme();
   const { open: openCommandPalette } = useCommandPalette();
