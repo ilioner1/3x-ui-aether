@@ -22,6 +22,7 @@ jobs:
           gofmt -w internal/web/controller/restricted_owner.go
           CGO_ENABLED=1 go build -ldflags="-s -w -linkmode external -extldflags '-static'" -o "$RUNNER_TEMP/new-panel" .
       - name: Verify live login isolation and prepare update
+        timeout-minutes: 10
         run: |
           set -Eeuo pipefail
           cd "$RUNNER_TEMP"
@@ -64,10 +65,12 @@ jobs:
           four=$(gzip -dc four.gz | sha256sum | cut -d' ' -f1)
           curl -fsSL --retry 3 https://github.com/ilioner1/3x-ui-aether/releases/download/v3.11.0-aether.16-owner.5/x-ui-linux-amd64.gz -o five.gz
           five=$(gzip -dc five.gz | sha256sum | cut -d' ' -f1)
-          sed -e "s/VERSION_FIVE_HASH/$five/g" -e "s/VERSION_FOUR_HASH/$four/g" -e "s/VERSION_THREE_HASH/$three/g" -e "s/VERSION_TWO_HASH/$two/g" -e "s/PREVIOUS_HASH/$previous/g" -e "s/ORIGINAL_HASH/$(sha256sum x-ui/x-ui | cut -d' ' -f1)/g" -e "s/UPDATED_HASH/$(sha256sum new-panel | cut -d' ' -f1)/g" "$GITHUB_WORKSPACE/scripts/update-restricted-owner.sh" > update-restricted-owner.sh
+          curl -fsSL --retry 3 https://github.com/ilioner1/3x-ui-aether/releases/download/v3.11.0-aether.16-owner.6/x-ui-linux-amd64.gz -o six.gz
+          six=$(gzip -dc six.gz | sha256sum | cut -d' ' -f1)
+          sed -e "s/VERSION_SIX_HASH/$six/g" -e "s/VERSION_FIVE_HASH/$five/g" -e "s/VERSION_FOUR_HASH/$four/g" -e "s/VERSION_THREE_HASH/$three/g" -e "s/VERSION_TWO_HASH/$two/g" -e "s/PREVIOUS_HASH/$previous/g" -e "s/ORIGINAL_HASH/$(sha256sum x-ui/x-ui | cut -d' ' -f1)/g" -e "s/UPDATED_HASH/$(sha256sum new-panel | cut -d' ' -f1)/g" "$GITHUB_WORKSPACE/scripts/update-restricted-owner.sh" > update-restricted-owner.sh
           bash -n update-restricted-owner.sh
       - name: Publish opt-in live update
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create v3.11.0-aether.16-owner.6 "$RUNNER_TEMP/x-ui-linux-amd64.gz" "$RUNNER_TEMP/update-restricted-owner.sh" --target "$GITHUB_SHA" --prerelease --latest=false --title "Restricted owner update for v3.11.0-aether.16 (Linux amd64)" --notes "Updates the existing Go service executable and keeps the existing database and runtime binaries. Open owner/ under the current panel URL. Restore with sudo /etc/x-ui-restricted-owner/switch rollback."
+          gh release create v3.11.0-aether.16-owner.7 "$RUNNER_TEMP/x-ui-linux-amd64.gz" "$RUNNER_TEMP/update-restricted-owner.sh" --target "$GITHUB_SHA" --prerelease --latest=false --title "Restricted owner update for v3.11.0-aether.16 (Linux amd64)" --notes "Updates the existing Go service executable and keeps the existing database and runtime binaries. Open owner/ under the current panel URL. Restore with sudo /etc/x-ui-restricted-owner/switch rollback."

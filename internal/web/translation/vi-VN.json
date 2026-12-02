@@ -2880,5 +2880,21 @@
     "restartXray": "Khởi động lại dịch vụ Xray",
     "restartXraySuccess": "Dịch vụ Xray đã được khởi động lại thành công",
     "settings": "Cài đặt"
+  },
+  "delegated": {
+    "limitedOwner": "Chủ sở hữu bị giới hạn",
+    "admin": "Quản trị viên",
+    "skip": "Chuyển đến nội dung",
+    "signIn": "Đăng nhập vào bảng điều khiển",
+    "overviewTitle": "Tổng quan bảng điều khiển",
+    "ownerOverview": "Theo dõi lưu lượng máy chủ và quản lý quyền truy cập bảng điều khiển.",
+    "adminOverview": "Xem các máy khách của bạn và theo dõi lưu lượng máy chủ.",
+    "interfaceTraffic": "Lưu lượng mạng máy chủ",
+    "serverHealth": "Tình trạng máy chủ",
+    "recentClients": "Máy khách mới thêm",
+    "viewAll": "Xem tất cả",
+    "ownerClientIntro": "Chọn kết nối đến, giới hạn lưu lượng và ngày hết hạn cho máy khách mới.",
+    "ownerClientUnavailable": "Cần bật ít nhất một kết nối đến để tạo máy khách.",
+    "enabledInbounds": "Kết nối đến đang bật"
   }
 }

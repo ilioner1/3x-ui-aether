@@ -77,7 +77,11 @@ export function peak(values: number[]): number {
 
 /* the seed bucket must be in the backend's allowedHistoryBuckets whitelist;
    2s is the smallest and matches the status poll cadence */
-export function useOverviewHistory(status: Status, hasData: boolean): OverviewHistory {
+export function useOverviewHistory(
+  status: Status,
+  hasData: boolean,
+  seedFromServer = true,
+): OverviewHistory {
   const [trend, setTrend] = useState<HistoryWindow>(emptyWindow);
 
   const seededUnscoped = useRef(false);
@@ -87,6 +91,7 @@ export function useOverviewHistory(status: Status, hasData: boolean): OverviewHi
     // The placeholder has no resource scope. Wait for the first real status,
     // then seed each scope once even if polling temporarily loses data.
     if (
+      !seedFromServer ||
       !hasData ||
       (seedState.current?.scope === status.resourceScope && seedState.current.complete)
     ) {
@@ -148,7 +153,7 @@ export function useOverviewHistory(status: Status, hasData: boolean): OverviewHi
     return () => {
       cancelled = true;
     };
-  }, [hasData, status.resourceScope]);
+  }, [hasData, seedFromServer, status.resourceScope]);
 
   // Each polled status is appended during render; an effect would show the
   // chart one sample behind the numbers beside it.

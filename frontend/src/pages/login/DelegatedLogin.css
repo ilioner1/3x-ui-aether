@@ -1,0 +1,68 @@
+.vanilla-panel.delegated-login {
+  min-height: 100svh;
+  color: var(--text);
+  background: radial-gradient(ellipse at 50% 4%, var(--surface), var(--app) 72%);
+}
+
+.delegated-login-content {
+  position: relative;
+  min-height: 100svh;
+  display: grid;
+  place-items: center;
+  padding: 78px 16px 56px;
+}
+
+.delegated-login .login-toolbar {
+  position: absolute;
+  inset-block-start: max(16px, env(safe-area-inset-top));
+  inset-inline-end: 20px;
+  inset-inline-start: auto;
+  display: flex;
+  gap: 8px;
+}
+
+.delegated-login .toolbar-btn {
+  color: var(--text);
+  background: var(--surface);
+  border-color: var(--border);
+  border-radius: 10px;
+}
+
+.delegated-login .login-wrapper {
+  width: min(100%, 410px);
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.delegated-login .login-card {
+  width: 100%;
+  max-width: none;
+  backdrop-filter: none;
+  padding: clamp(24px, 6vw, 36px);
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  box-shadow: var(--overlay-shadow);
+}
+
+.delegated-login :is(.login-wrapper, .login-card)::before,
+.delegated-login .login-wrapper::after { content: none; }
+
+.delegated-login .brand {
+  display: inline-flex;
+  flex-direction: row;
+  margin-block-end: 22px;
+}
+.delegated-login .login-card h1 {
+  margin: 0;
+  font-size: clamp(1.35rem, 5vw, 1.65rem);
+  font-weight: 680;
+  letter-spacing: -.025em;
+}
+.delegated-login .login-card > p { margin-block: 4px 24px; }
+.delegated-login .login-form :is(.ant-input-affix-wrapper, .ant-btn) { min-height: 44px; }
+.delegated-login .login-form .ant-input-prefix { color: var(--muted); }
+.delegated-login .submit-row { margin-block: 24px 0; }
+.delegated-login .submit-row .ant-btn { font-weight: 650; }

@@ -1,4 +1,3 @@
-import { isDelegatedPanel } from '@/lib/panel-access';
 import { lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button, ConfigProvider, Layout, Modal, Result, Spin, message } from 'antd';
@@ -81,7 +80,6 @@ export default function IndexPage() {
   const history = useOverviewHistory(status, fetched && !fetchError);
 
   useEffect(() => {
-    if (isDelegatedPanel) return;
     HttpUtil.post<{ accessLogEnable?: boolean; devChannelEnable?: boolean }>(
       '/panel/api/setting/defaultSettings',
     ).then((msg) => {
@@ -199,29 +197,27 @@ export default function IndexPage() {
                 />
               ) : (
                 <div className="ov-page">
-                  {!isDelegatedPanel && (
-                    <OverviewActionBar
-                      status={status}
-                      isMobile={isMobile}
-                      accessLogEnable={accessLogEnable}
-                      panelVersion={displayVersion}
-                      latestVersion={panelUpdateInfo.latestVersion}
-                      updateAvailable={panelUpdateInfo.updateAvailable}
-                      onStopXray={stopXray}
-                      onRestartXray={restartXray}
-                      onOpenLogs={() => setLogsOpen(true)}
-                      onOpenXrayLogs={() => setXrayLogsOpen(true)}
-                      onOpenAmneziaWGLogs={() => setAmneziawgLogsOpen(true)}
-                      onOpenConfig={openConfig}
-                      onOpenBackup={() => setBackupOpen(true)}
-                      onOpenSystemHistory={() => setSysHistoryOpen(true)}
-                      onOpenXrayMetrics={() => setXrayMetricsOpen(true)}
-                      onOpenPanelUpdate={() => setPanelUpdateOpen(true)}
-                      onOpenVersionSwitch={() => setVersionOpen(true)}
-                    />
-                  )}
+                  <OverviewActionBar
+                    status={status}
+                    isMobile={isMobile}
+                    accessLogEnable={accessLogEnable}
+                    panelVersion={displayVersion}
+                    latestVersion={panelUpdateInfo.latestVersion}
+                    updateAvailable={panelUpdateInfo.updateAvailable}
+                    onStopXray={stopXray}
+                    onRestartXray={restartXray}
+                    onOpenLogs={() => setLogsOpen(true)}
+                    onOpenXrayLogs={() => setXrayLogsOpen(true)}
+                    onOpenAmneziaWGLogs={() => setAmneziawgLogsOpen(true)}
+                    onOpenConfig={openConfig}
+                    onOpenBackup={() => setBackupOpen(true)}
+                    onOpenSystemHistory={() => setSysHistoryOpen(true)}
+                    onOpenXrayMetrics={() => setXrayMetricsOpen(true)}
+                    onOpenPanelUpdate={() => setPanelUpdateOpen(true)}
+                    onOpenVersionSwitch={() => setVersionOpen(true)}
+                  />
 
-                  {!isDelegatedPanel && <SponsorSlot slot="dashboard" />}
+                  <SponsorSlot slot="dashboard" />
 
                   {health && (
                     <div className="ov-health" style={{ color: health.color }}>
@@ -232,16 +228,7 @@ export default function IndexPage() {
 
                   <hr className="ov-rule" />
 
-                  {isDelegatedPanel ? (
-                    <section className="metric-grid">
-                      {[
-                        {label:t('pages.index.cpu'), icon:<DashboardOutlined/>, value:status.cpu.percent, detail:CPUFormatter.cpuCoreFormat(status.cpuCores)},
-                        {label:t('pages.index.memory'), icon:<DatabaseOutlined/>, value:status.mem.percent, detail:SizeFormatter.sizeFormat(status.mem.current)},
-                        {label:t('pages.index.swap'), icon:<SwapOutlined/>, value:status.swap.percent, detail:SizeFormatter.sizeFormat(status.swap.current)},
-                        {label:t('pages.index.storage'), icon:<HddOutlined/>, value:status.disk.percent, detail:SizeFormatter.sizeFormat(status.disk.current)},
-                      ].map(metric => <article className="surface metric-card" key={metric.label}><span className="metric-icon">{metric.icon}</span><div className="metric-copy"><h3>{metric.label}</h3><strong>{Math.round(metric.value)}%</strong><span className="metric-detail">{metric.detail}</span></div></article>)}
-                    </section>
-                  ) : <div className="ov-vitals">
+                  <div className="ov-vitals">
                     <VitalTile
                       icon={<DashboardOutlined aria-hidden />}
                       label={t('pages.index.cpu')}
@@ -292,7 +279,7 @@ export default function IndexPage() {
                       data={history.series.diskUsage}
                       isMobile={isMobile}
                     />
-                  </div>}
+                  </div>
                   <div className="ov-mid">
                     <ThroughputCard
                       status={status}

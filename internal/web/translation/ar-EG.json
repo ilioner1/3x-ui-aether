@@ -2880,5 +2880,21 @@
     "restartXray": "إعادة تشغيل خدمة Xray",
     "restartXraySuccess": "تمت إعادة تشغيل خدمة Xray بنجاح",
     "settings": "الإعدادات"
+  },
+  "delegated": {
+    "limitedOwner": "المالك المقيّد",
+    "admin": "المشرف",
+    "skip": "انتقل إلى المحتوى",
+    "signIn": "تسجيل الدخول إلى اللوحة",
+    "overviewTitle": "نظرة عامة على اللوحة",
+    "ownerOverview": "راقب حركة مرور الخادم وأدِر الوصول إلى اللوحة.",
+    "adminOverview": "راجع عملاءك وراقب حركة مرور الخادم.",
+    "interfaceTraffic": "حركة مرور شبكة الخادم",
+    "serverHealth": "حالة الخادم",
+    "recentClients": "العملاء المضافون مؤخرًا",
+    "viewAll": "عرض الكل",
+    "ownerClientIntro": "اختر الاتصالات الواردة وحد الاستخدام وتاريخ انتهاء صلاحية العميل الجديد.",
+    "ownerClientUnavailable": "يلزم اتصال وارد مفعّل لإنشاء عميل.",
+    "enabledInbounds": "الاتصالات الواردة المفعّلة"
   }
 }

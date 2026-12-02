@@ -2880,5 +2880,21 @@
     "restartXray": "Reštartovať službu Xray",
     "restartXraySuccess": "Xray bol úspešne reštartovaný",
     "settings": "Nastavenia"
+  },
+  "delegated": {
+    "limitedOwner": "Vlastník s obmedzeným prístupom",
+    "admin": "Správca",
+    "skip": "Preskočiť na obsah",
+    "signIn": "Prihlásiť sa do panela",
+    "overviewTitle": "Prehľad panela",
+    "ownerOverview": "Sledujte prevádzku servera a spravujte prístup k panelu.",
+    "adminOverview": "Pozrite si svojich klientov a sledujte prevádzku servera.",
+    "interfaceTraffic": "Sieťová prevádzka servera",
+    "serverHealth": "Stav servera",
+    "recentClients": "Nedávno pridaní klienti",
+    "viewAll": "Zobraziť všetkých",
+    "ownerClientIntro": "Vyberte vstupné pripojenia, limit prenosu a dátum vypršania platnosti nového klienta.",
+    "ownerClientUnavailable": "Na vytvorenie klienta je potrebné povolené vstupné pripojenie.",
+    "enabledInbounds": "Povolené vstupné pripojenia"
   }
 }

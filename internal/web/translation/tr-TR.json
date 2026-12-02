@@ -2880,5 +2880,21 @@
     "restartXray": "Xray Hizmetini Yeniden Başlat",
     "restartXraySuccess": "Xray hizmeti başarıyla yeniden başlatıldı",
     "settings": "Ayarlar"
+  },
+  "delegated": {
+    "limitedOwner": "Kısıtlı sahip",
+    "admin": "Yönetici",
+    "skip": "İçeriğe geç",
+    "signIn": "Panele giriş yap",
+    "overviewTitle": "Panel özeti",
+    "ownerOverview": "Sunucu trafiğini izleyin ve panel erişimini yönetin.",
+    "adminOverview": "İstemcilerinizi inceleyin ve sunucu trafiğini izleyin.",
+    "interfaceTraffic": "Sunucu ağ trafiği",
+    "serverHealth": "Sunucu durumu",
+    "recentClients": "Son eklenen istemciler",
+    "viewAll": "Tümünü gör",
+    "ownerClientIntro": "Yeni istemci için gelen bağlantıları, trafik sınırını ve son kullanma tarihini seçin.",
+    "ownerClientUnavailable": "İstemci oluşturmak için etkin bir gelen bağlantı gerekir.",
+    "enabledInbounds": "Etkin gelen bağlantılar"
   }
 }

@@ -2880,5 +2880,21 @@
     "restartXray": "راه‌اندازی مجدد سرویس Xray",
     "restartXraySuccess": "سرویس Xray با موفقیت مجدداً راه‌اندازی شد",
     "settings": "تنظیمات"
+  },
+  "delegated": {
+    "limitedOwner": "اونر محدود",
+    "admin": "ادمین",
+    "skip": "رفتن به محتوا",
+    "signIn": "ورود به پنل",
+    "overviewTitle": "نمای کلی پنل",
+    "ownerOverview": "ترافیک سرور را بررسی و دسترسی به پنل را مدیریت کنید.",
+    "adminOverview": "وضعیت کلاینت‌های خودتان و ترافیک سرور را بررسی کنید.",
+    "interfaceTraffic": "ترافیک شبکهٔ سرور",
+    "serverHealth": "وضعیت سرور",
+    "recentClients": "کلاینت‌های تازه‌اضافه‌شده",
+    "viewAll": "مشاهدهٔ همه",
+    "ownerClientIntro": "اینباندها، سقف مصرف و تاریخ انقضای کلاینت جدید را مشخص کنید.",
+    "ownerClientUnavailable": "برای ساخت کلاینت، دست‌کم یک اینباند فعال لازم است.",
+    "enabledInbounds": "اینباندهای فعال"
   }
 }

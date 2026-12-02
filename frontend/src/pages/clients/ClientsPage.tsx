@@ -1221,6 +1221,7 @@ export default function ClientsPage() {
       {
         title: t('pages.clients.speed'),
         key: 'speed',
+        hidden: isDelegatedPanel,
         width: SPEED_COLUMN_WIDTH,
         align: 'center',
         render: (_v, record) => {
@@ -1334,6 +1335,14 @@ export default function ClientsPage() {
         <Layout className="content-shell">
           <PanelTopbar />
           <Layout.Content id="content-layout" className="content-area">
+            {isLimitedOwner && (
+              <div className="page-heading delegated-page-heading">
+                <div>
+                  <h2>{t('pages.clients.addClients')}</h2>
+                  <p>{t('delegated.ownerClientIntro')}</p>
+                </div>
+              </div>
+            )}
             <Spin
               aria-live="off"
               spinning={!fetched || !hostsFetched}
@@ -1354,9 +1363,27 @@ export default function ClientsPage() {
                     </Button>
                   }
                 />
+              ) : isLimitedOwner ? (
+                <Card className="owner-client-form">
+                  {inbounds.some((inbound) => inbound.enable) ? (
+                    <LazyMount when>
+                      <ClientFormModal
+                        open
+                        inline
+                        mode="add"
+                        client={null}
+                        inbounds={inbounds}
+                        save={onSave}
+                        onOpenChange={setFormOpen}
+                      />
+                    </LazyMount>
+                  ) : (
+                    <p className="empty" role="status">{t('delegated.ownerClientUnavailable')}</p>
+                  )}
+                </Card>
               ) : (
                 <Row gutter={[isMobile ? 8 : 16, isMobile ? 8 : 12]}>
-                  {!isLimitedOwner && <Col span={24}>
+                  <Col span={24}>
                     <Card size="small" hoverable className="summary-card">
                       <Row gutter={[16, 12]}>
                         <Col xs={12} sm={8} md={4}>
@@ -1418,7 +1445,7 @@ export default function ClientsPage() {
                         </Col>
                       </Row>
                     </Card>
-                  </Col>}
+                  </Col>
                   <Col span={24}>
                     <Card size="small" hoverable title={
                         <div className="card-toolbar">
@@ -1430,7 +1457,7 @@ export default function ClientsPage() {
                               onClick={onAdd}
                               aria-label={t('pages.clients.addClients')}
                             >
-                              {!isMobile && t('pages.clients.addClients')}
+                              {(!isMobile || isDelegatedPanel) && t('pages.clients.addClients')}
                             </Button>
                           ) : (
                             <Tag
@@ -1579,11 +1606,11 @@ export default function ClientsPage() {
                         </div>
                       }
                     >
-                      {!isLimitedOwner && <><div className={isMobile ? 'filter-bar mobile' : 'filter-bar'}>
+                      <div className={isMobile ? 'filter-bar mobile' : 'filter-bar'}>
                         <Input
                           value={searchKey}
                           onChange={(e) => setSearchKey(e.target.value)}
-                          placeholder={t('pages.clients.searchPlaceholder')}
+                          placeholder={t(isDelegatedPanel ? 'search' : 'pages.clients.searchPlaceholder')}
                           allowClear
                           prefix={<SearchOutlined aria-hidden />}
                           size={isMobile ? 'small' : 'middle'}
@@ -1753,7 +1780,7 @@ export default function ClientsPage() {
                           rowSelection={isDelegatedPanel ? undefined : rowSelection}
                           pagination={tablePagination}
                           size="small"
-                          scroll={{ x: 1200 }}
+                          scroll={{ x: isDelegatedPanel ? 850 : 1200 }}
                           onChange={onTableChange}
                           locale={{
                             emptyText: (
@@ -1930,7 +1957,9 @@ export default function ClientsPage() {
                                       </Dropdown>
                                     </div>
                                   </div>
-                                  <ClientCardComment comment={row.comment} />
+                                  {!isDelegatedPanel && !adminClients && (
+                                    <ClientCardComment comment={row.comment} />
+                                  )}
                                   <ClientTrafficCell
                                     compact
                                     up={row.traffic?.up}
@@ -1954,7 +1983,6 @@ export default function ClientsPage() {
                           </div>
                         </Spin>
                       )}
-                    </>}
                     </Card>
                   </Col>
                 </Row>

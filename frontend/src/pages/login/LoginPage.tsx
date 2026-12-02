@@ -32,6 +32,9 @@ import { pauseAnimationsUntilLeave, useTheme } from '@/hooks/useTheme';
 import { LoginFormSchema, TwoFactorCodeSchema, type LoginFormValues } from '@/schemas/login';
 import '@/styles/panel-design.css';
 import './LoginPage.css';
+import mark from '@/layouts/vanilla/mark.svg';
+import '@/layouts/vanilla/base.css';
+import './DelegatedLogin.css';
 
 const HEADLINE_INTERVAL_MS = 2000;
 
@@ -40,7 +43,7 @@ type LoginForm = LoginFormValues;
 const basePath = window.X_UI_BASE_PATH || '';
 
 export default function LoginPage() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { isDark, isUltra, toggleTheme, toggleUltra, antdThemeConfig } = useTheme();
   const [messageApi, messageContextHolder] = message.useMessage();
 
@@ -54,9 +57,11 @@ export default function LoginPage() {
   const [headlineIndex, setHeadlineIndex] = useState(0);
   const methods = useForm<LoginForm>({
     defaultValues: {
-      username: isLimitedOwner ? "owner" : isDelegatedPanel
-        ? (new URLSearchParams(window.location.search).get('account')?.slice(0, 64) ?? '')
-        : '',
+      username: isLimitedOwner
+        ? 'owner'
+        : isDelegatedPanel
+          ? (new URLSearchParams(window.location.search).get('account')?.slice(0, 64) ?? '')
+          : '',
       password: '',
       twoFactorCode: '',
     },
@@ -66,6 +71,7 @@ export default function LoginPage() {
   const headlineWords = useMemo(() => [t('pages.login.hello'), t('pages.login.title')], [t]);
 
   useEffect(() => {
+    if (isDelegatedPanel) return;
     const timer = window.setInterval(() => {
       setHeadlineIndex((i) => (i + 1) % headlineWords.length);
     }, HEADLINE_INTERVAL_MS);
@@ -89,9 +95,13 @@ export default function LoginPage() {
   const onSubmit = useCallback(async (values: LoginForm) => {
     setSubmitting(true);
     try {
-      const msg = await HttpUtil.post(isLimitedOwner ? '/owner/login' : isDelegatedPanel ? '/admin/login' : '/login', values);
+      const msg = await HttpUtil.post(
+        isLimitedOwner ? '/owner/login' : isDelegatedPanel ? '/admin/login' : '/login',
+        values,
+      );
       if (msg.success)
-        window.location.href = basePath + (isLimitedOwner ? 'owner/' : isDelegatedPanel ? 'admin/panel/' : 'panel/');
+        window.location.href =
+          basePath + (isLimitedOwner ? 'owner/' : isDelegatedPanel ? 'admin/panel/' : 'panel/');
     } finally {
       setSubmitting(false);
     }
@@ -103,6 +113,10 @@ export default function LoginPage() {
   }, []);
 
   const cycleTheme = useCallback(() => {
+    if (isDelegatedPanel) {
+      toggleTheme();
+      return;
+    }
     pauseAnimationsUntilLeave('login-theme-cycle');
     if (!isDark) {
       toggleTheme();
@@ -138,7 +152,13 @@ export default function LoginPage() {
     [],
   );
 
-  const themeIcon = !isDark ? (
+  const themeIcon = isDelegatedPanel ? (
+    isDark ? (
+      <SunOutlined aria-hidden />
+    ) : (
+      <MoonOutlined aria-hidden />
+    )
+  ) : !isDark ? (
     <SunOutlined aria-hidden />
   ) : !isUltra ? (
     <MoonOutlined aria-hidden />
@@ -147,10 +167,14 @@ export default function LoginPage() {
   );
 
   return (
-    <ConfigProvider theme={antdThemeConfig}>
+    <ConfigProvider theme={antdThemeConfig} direction={isDelegatedPanel ? i18n.dir() : undefined}>
       {messageContextHolder}
-      <Layout className={pageClass}>
-        <Layout.Content className="login-content">
+      <Layout
+        className={isDelegatedPanel ? 'vanilla-panel delegated-login' : pageClass}
+        data-theme={isDelegatedPanel ? (isDark ? 'dark' : 'light') : undefined}
+        dir={isDelegatedPanel ? i18n.dir() : undefined}
+      >
+        <Layout.Content className={isDelegatedPanel ? 'delegated-login-content' : 'login-content'}>
           <div className="login-toolbar">
             <Button
               id="login-theme-cycle"
@@ -195,13 +219,28 @@ export default function LoginPage() {
               </div>
             ) : (
               <div className="login-card">
-                <div className="brand">
-                  <span className="brand-name">3X-UI</span>
-                  <span className="brand-accent" aria-hidden="true" />
-                </div>
-                <h2 className="welcome">
-                  <b key={headlineIndex}>{headlineWords[headlineIndex]}</b>
-                </h2>
+                {isDelegatedPanel ? (
+                  <>
+                    <div className="brand">
+                      <img className="brand-mark" alt="" src={mark} />
+                      <span>3X-UI</span>
+                    </div>
+                    <h1>{t('delegated.signIn')}</h1>
+                    <p className="muted">
+                      {t(isLimitedOwner ? 'delegated.limitedOwner' : 'delegated.admin')}
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <div className="brand">
+                      <span className="brand-name">3X-UI</span>
+                      <span className="brand-accent" aria-hidden="true" />
+                    </div>
+                    <h2 className="welcome">
+                      <b key={headlineIndex}>{headlineWords[headlineIndex]}</b>
+                    </h2>
+                  </>
+                )}
 
                 <FormProvider {...methods}>
                   <Form
@@ -264,7 +303,9 @@ export default function LoginPage() {
                     </Form.Item>
                   </Form>
                 </FormProvider>
-                <SponsorSlot slot="login" variant="compact" className="login-sponsor" />
+                {!isDelegatedPanel && (
+                  <SponsorSlot slot="login" variant="compact" className="login-sponsor" />
+                )}
               </div>
             )}
           </div>

@@ -54,7 +54,7 @@
   --layer-skip: 50;
 }
 
-[data-theme="dark"] {
+:scope[data-theme="dark"] {
   color-scheme: dark;
   --app: #09090b;
   --surface: #111113;

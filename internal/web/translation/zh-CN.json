@@ -2880,5 +2880,21 @@
     "restartXray": "重启 Xray 服务",
     "restartXraySuccess": "Xray 服务已成功重启",
     "settings": "设置"
+  },
+  "delegated": {
+    "limitedOwner": "受限所有者",
+    "admin": "管理员",
+    "skip": "跳转到内容",
+    "signIn": "登录面板",
+    "overviewTitle": "面板概览",
+    "ownerOverview": "监控服务器流量并管理面板访问权限。",
+    "adminOverview": "查看您的客户端并监控服务器流量。",
+    "interfaceTraffic": "服务器网络流量",
+    "serverHealth": "服务器状态",
+    "recentClients": "最近添加的客户端",
+    "viewAll": "查看全部",
+    "ownerClientIntro": "为新客户端选择入站、流量上限和到期日期。",
+    "ownerClientUnavailable": "创建客户端至少需要一个已启用的入站。",
+    "enabledInbounds": "已启用的入站"
   }
 }

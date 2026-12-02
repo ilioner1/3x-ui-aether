@@ -2880,5 +2880,21 @@
     "restartXray": "Mulai Ulang Layanan Xray",
     "restartXraySuccess": "Layanan Xray berhasil dimulai ulang",
     "settings": "Pengaturan"
+  },
+  "delegated": {
+    "limitedOwner": "Pemilik terbatas",
+    "admin": "Admin",
+    "skip": "Lewati ke konten",
+    "signIn": "Masuk ke panel",
+    "overviewTitle": "Ringkasan panel",
+    "ownerOverview": "Pantau lalu lintas server dan kelola akses ke panel.",
+    "adminOverview": "Tinjau klien Anda dan pantau lalu lintas server.",
+    "interfaceTraffic": "Lalu lintas jaringan server",
+    "serverHealth": "Kondisi server",
+    "recentClients": "Klien yang baru ditambahkan",
+    "viewAll": "Lihat semua",
+    "ownerClientIntro": "Pilih koneksi masuk, batas lalu lintas, dan tanggal kedaluwarsa klien baru.",
+    "ownerClientUnavailable": "Koneksi masuk harus diaktifkan untuk membuat klien.",
+    "enabledInbounds": "Koneksi masuk aktif"
   }
 }

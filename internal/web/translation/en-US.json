@@ -2880,5 +2880,21 @@
     "restartXray": "Restart Xray Service",
     "restartXraySuccess": "Xray has been successfully relaunched",
     "settings": "Settings"
+  },
+  "delegated": {
+    "limitedOwner": "Restricted owner",
+    "admin": "Admin",
+    "skip": "Skip to content",
+    "signIn": "Sign in to your panel",
+    "overviewTitle": "Workspace overview",
+    "ownerOverview": "Monitor server traffic and manage access to your panel.",
+    "adminOverview": "Review your clients and monitor server traffic.",
+    "interfaceTraffic": "Server network traffic",
+    "serverHealth": "Server health",
+    "recentClients": "Recently added clients",
+    "viewAll": "View all",
+    "ownerClientIntro": "Choose the inbounds, traffic limit, and expiration date for a new client.",
+    "ownerClientUnavailable": "An enabled inbound is required to create a client.",
+    "enabledInbounds": "Enabled inbounds"
   }
 }

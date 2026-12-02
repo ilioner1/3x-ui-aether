@@ -118,6 +118,7 @@ interface SaveCreatePayload {
 
 interface ClientFormModalProps {
   open: boolean;
+  inline?: boolean;
   mode: Mode;
   client: ClientRecord | null;
   inbounds: InboundOption[];
@@ -252,6 +253,7 @@ export function resolveTotalBytes(
 
 export default function ClientFormModal({
   open,
+  inline = false,
   mode,
   client,
   inbounds,
@@ -748,7 +750,10 @@ export default function ClientFormModal({
                 { client: payload, inboundIds: values.inboundIds },
                 { isEdit: false, email: '', externalLinks: [] },
               );
-        if (msg?.success) close();
+        if (msg?.success) {
+          if (inline) methods.reset(EMPTY);
+          else close();
+        }
       } finally {
         setSubmitting(false);
       }
@@ -931,6 +936,75 @@ export default function ClientFormModal({
     }
   }
 
+  const delegatedFields = (
+    <>
+      {isEdit ? (
+        <FormField name="comment" label={t('pages.clients.comment')} required>
+          <Input maxLength={100} />
+        </FormField>
+      ) : (
+        <>
+          <FormField name="email" label={t('pages.clients.email')} required>
+            <Input maxLength={100} />
+          </FormField>
+          <Form.Item
+            label={t('pages.clients.attachedInbounds')}
+            htmlFor={`${uid}-delegate-inbound`}
+            required
+          >
+            <SelectAllClearButtons
+              options={delegatedInboundOptions}
+              value={inboundIds}
+              onChange={handleInboundChange}
+            />
+            <Select
+              id={`${uid}-delegate-inbound`}
+              mode="multiple"
+              tagRender={selectTagRender}
+              value={inboundIds}
+              onChange={handleInboundChange}
+              options={delegatedInboundOptions}
+              placeholder={t('pages.clients.selectInbound')}
+            />
+          </Form.Item>
+        </>
+      )}
+      <FormField name="totalGB" label={t('pages.clients.totalGB')}>
+        <InputNumber min={0} max={1000000} style={{ width: '100%' }} />
+      </FormField>
+      <Form.Item label={t('pages.clients.expiryTime')} htmlFor={`${uid}-delegate-expiry`}>
+        <DateTimePicker
+          id={`${uid}-delegate-expiry`}
+          value={expiryDayjs}
+          onChange={(date) => methods.setValue('expiryDate', date?.valueOf() ?? 0)}
+        />
+      </Form.Item>
+      <Form.Item label={t('pages.clients.enabled')} htmlFor={`${uid}-delegate-enabled`}>
+        <Switch
+          id={`${uid}-delegate-enabled`}
+          checked={enable}
+          onChange={(next) => methods.setValue('enable', next)}
+        />
+      </Form.Item>
+    </>
+  );
+
+  if (inline) {
+    return (
+      <>
+        {messageContextHolder}
+        <FormProvider {...methods}>
+          <Form layout="vertical" aria-label={t('pages.clients.addClient')} onFinish={onSubmit}>
+            {delegatedFields}
+            <Button type="primary" htmlType="submit" loading={submitting}>
+              {t('create')}
+            </Button>
+          </Form>
+        </FormProvider>
+      </>
+    );
+  }
+
   return (
     <>
       {messageContextHolder}
@@ -979,56 +1053,7 @@ export default function ClientFormModal({
         <FormProvider {...methods}>
           <Form layout="vertical">
             {isDelegatedPanel ? (
-              <>
-                {isEdit ? (
-                  <FormField name="comment" label={t('pages.clients.comment')} required>
-                    <Input maxLength={100} />
-                  </FormField>
-                ) : (
-                  <>
-                    <FormField name="email" label={t('pages.clients.email')} required>
-                      <Input maxLength={100} />
-                    </FormField>
-                    <Form.Item
-                      label={t('pages.clients.attachedInbounds')}
-                      htmlFor={`${uid}-delegate-inbound`}
-                      required
-                    >
-                      <SelectAllClearButtons
-                        options={delegatedInboundOptions}
-                        value={inboundIds}
-                        onChange={handleInboundChange}
-                      />
-                      <Select
-                        id={`${uid}-delegate-inbound`}
-                        mode="multiple"
-                        tagRender={selectTagRender}
-                        value={inboundIds}
-                        onChange={handleInboundChange}
-                        options={delegatedInboundOptions}
-                        placeholder={t('pages.clients.selectInbound')}
-                      />
-                    </Form.Item>
-                  </>
-                )}
-                <FormField name="totalGB" label={t('pages.clients.totalGB')}>
-                  <InputNumber min={0} max={1000000} style={{ width: '100%' }} />
-                </FormField>
-                <Form.Item label={t('pages.clients.expiryTime')} htmlFor={`${uid}-delegate-expiry`}>
-                  <DateTimePicker
-                    id={`${uid}-delegate-expiry`}
-                    value={expiryDayjs}
-                    onChange={(date) => methods.setValue('expiryDate', date?.valueOf() ?? 0)}
-                  />
-                </Form.Item>
-                <Form.Item label={t('pages.clients.enabled')} htmlFor={`${uid}-delegate-enabled`}>
-                  <Switch
-                    id={`${uid}-delegate-enabled`}
-                    checked={enable}
-                    onChange={(next) => methods.setValue('enable', next)}
-                  />
-                </Form.Item>
-              </>
+              delegatedFields
             ) : (
               <Tabs
                 defaultActiveKey="basic"

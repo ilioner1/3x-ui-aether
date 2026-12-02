@@ -2880,5 +2880,21 @@
     "restartXray": "Reiniciar serviço Xray",
     "restartXraySuccess": "O serviço Xray foi reiniciado com sucesso",
     "settings": "Configurações"
+  },
+  "delegated": {
+    "limitedOwner": "Proprietário restrito",
+    "admin": "Administrador",
+    "skip": "Pular para o conteúdo",
+    "signIn": "Entrar no painel",
+    "overviewTitle": "Visão geral do painel",
+    "ownerOverview": "Monitore o tráfego do servidor e gerencie o acesso ao painel.",
+    "adminOverview": "Veja seus clientes e acompanhe o tráfego do servidor.",
+    "interfaceTraffic": "Tráfego de rede do servidor",
+    "serverHealth": "Estado do servidor",
+    "recentClients": "Clientes adicionados recentemente",
+    "viewAll": "Ver todos",
+    "ownerClientIntro": "Escolha as entradas, o limite de tráfego e a data de expiração do novo cliente.",
+    "ownerClientUnavailable": "É necessária uma entrada habilitada para criar um cliente.",
+    "enabledInbounds": "Entradas habilitadas"
   }
 }

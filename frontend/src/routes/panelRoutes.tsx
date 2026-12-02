@@ -18,7 +18,9 @@ import {
   ToolOutlined,
 } from '@ant-design/icons';
 
-const IndexPage = lazy(() => import('@/pages/index/IndexPage'));
+const IndexPage = isDelegatedPanel
+  ? lazy(() => import('@/pages/index/DelegatedOverview'))
+  : lazy(() => import('@/pages/index/IndexPage'));
 const InboundsPage = lazy(() => import('@/pages/inbounds/InboundsPage'));
 const ClientsPage = lazy(() => import('@/pages/clients/ClientsPage'));
 const AdminsPage = lazy(() => import('@/pages/admins/AdminsPage'));

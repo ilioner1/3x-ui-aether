@@ -2880,5 +2880,21 @@
     "restartXray": "Xrayサービスを再起動",
     "restartXraySuccess": "Xrayサービスが正常に再起動されました",
     "settings": "設定"
+  },
+  "delegated": {
+    "limitedOwner": "制限付きオーナー",
+    "admin": "管理者",
+    "skip": "コンテンツへ移動",
+    "signIn": "パネルにサインイン",
+    "overviewTitle": "パネルの概要",
+    "ownerOverview": "サーバーの通信量を監視し、パネルへのアクセスを管理します。",
+    "adminOverview": "クライアントとサーバーの通信量を確認します。",
+    "interfaceTraffic": "サーバーのネットワーク通信量",
+    "serverHealth": "サーバーの状態",
+    "recentClients": "最近追加したクライアント",
+    "viewAll": "すべて表示",
+    "ownerClientIntro": "新しいクライアントのインバウンド、通信量の上限、有効期限を選択します。",
+    "ownerClientUnavailable": "クライアントを作成するには、有効なインバウンドが必要です。",
+    "enabledInbounds": "有効なインバウンド"
   }
 }

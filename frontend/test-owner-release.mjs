@@ -50,8 +50,7 @@ try {
   }
   assert.equal((await page.request.post(api+'clients/add',{data:{email:'bad'}})).status(),403);
   await page.goto(base+'clients');
-  await page.locator('.clients-page .card-toolbar .ant-btn-primary').click();
-  const clientForm = page.getByRole('dialog');
+  const clientForm = page.getByRole('form', { name: 'Add Client', exact: true });
   await clientForm.locator('input.ant-input').first().fill('owner-client-test');
   await clientForm.getByRole('combobox').first().click();
   await page.getByText('Fixture VLESS',{exact:true}).last().click();
@@ -64,6 +63,11 @@ try {
   await delegate.goto(new URL('../admin/',base).href);
   await login(delegate,'browser-owner-test','browser-fixture-password');
   await delegate.locator('.vanilla-panel aside .sidebar-nav').waitFor();
+  await delegate.locator('.delegated-dashboard .health-card .health-list').waitFor();
+  assert.equal(await delegate.getByText('IP Addresses', { exact: true }).count(), 0);
+  const delegateStatus = await delegate.request.get(new URL('../admin/api/server/status', base).href);
+  assert.equal(delegateStatus.status(), 200);
+  assert.ok((await delegateStatus.json()).obj.publicIP);
   await delegate.setViewportSize({width:390,height:844});
   await delegate.locator('.mobile-menu').click();
   await delegate.locator('dialog[open] .sidebar-nav a[href$="/inbounds"]').click();

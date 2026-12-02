@@ -2,9 +2,11 @@ import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useSt
 import type { ReactNode } from 'react';
 import { theme as antdTheme } from 'antd';
 import type { ThemeConfig } from 'antd';
+import { isDelegatedPanel } from '@/lib/panel-access';
 
 const STORAGE_DARK = 'dark-mode';
 const STORAGE_ULTRA = 'isUltraDarkThemeEnabled';
+const STORAGE_DELEGATED = 'vanilla-panel-theme';
 
 function readBool(key: string, fallback: boolean): boolean {
   const raw = localStorage.getItem(key);
@@ -30,8 +32,13 @@ function applyDom(isDark: boolean, isUltra: boolean) {
 }
 
 // module load so the document is in the right theme before React mounts.
-const initialDark = readBool(STORAGE_DARK, true);
-const initialUltra = readBool(STORAGE_ULTRA, false);
+const delegatedTheme = isDelegatedPanel ? localStorage.getItem(STORAGE_DELEGATED) : null;
+const initialDark = isDelegatedPanel
+  ? delegatedTheme
+    ? delegatedTheme === 'dark'
+    : window.matchMedia('(prefers-color-scheme: dark)').matches
+  : readBool(STORAGE_DARK, true);
+const initialUltra = !isDelegatedPanel && readBool(STORAGE_ULTRA, false);
 applyDom(initialDark, initialUltra);
 
 const DARK_TOKENS = {
@@ -178,8 +185,12 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
 
   useLayoutEffect(() => {
     applyDom(isDark, isUltra);
-    localStorage.setItem(STORAGE_DARK, String(isDark));
-    localStorage.setItem(STORAGE_ULTRA, String(isUltra));
+    if (isDelegatedPanel) {
+      localStorage.setItem(STORAGE_DELEGATED, isDark ? 'dark' : 'light');
+    } else {
+      localStorage.setItem(STORAGE_DARK, String(isDark));
+      localStorage.setItem(STORAGE_ULTRA, String(isUltra));
+    }
   }, [isDark, isUltra]);
 
   const toggleTheme = useCallback(() => setIsDark((v) => !v), []);
