@@ -166,13 +166,14 @@ const ApiTokenUnixMillisecondsThreshold int64 = 100_000_000_000
 
 const (
 	ApiScopeAdmin     = "admin"
+	ApiScopeSales     = "delegated-sales"
 	ApiScopeMonitor   = "monitor"
 	ApiScopeNodeSync  = "node-sync"
 	ApiScopeNodeAdmin = "node-admin"
 )
 
 func IsKnownApiScope(s string) bool {
-	return s == ApiScopeAdmin || s == ApiScopeMonitor || s == ApiScopeNodeSync || s == ApiScopeNodeAdmin
+	return s == ApiScopeAdmin || s == ApiScopeMonitor || s == ApiScopeNodeSync || s == ApiScopeNodeAdmin || s == ApiScopeSales
 }
 
 func IsNodeSyncApiScope(s string) bool {

@@ -29,7 +29,7 @@ interface ApiMsg<T = unknown> {
   obj?: T;
 }
 
-type ApiTokenScope = 'admin' | 'monitor' | 'node-sync' | 'node-admin';
+type ApiTokenScope = 'admin' | 'monitor' | 'node-sync' | 'node-admin' | 'delegated-sales';
 
 interface ApiTokenRow {
   id: number;
@@ -251,6 +251,11 @@ export default function SecurityTab({ allSetting, updateSetting, saveSetting }: 
       label: t('pages.settings.security.apiTokenScopeNodeSync'),
       description: t('pages.settings.security.apiTokenScopeNodeSyncDesc'),
       color: 'gold',
+    },
+    'delegated-sales': {
+      label: 'Delegated sales',
+      description: 'Read the sales catalog, provision paid reseller accounts, and issue trial subscriptions.',
+      color: 'purple',
     },
     'node-admin': {
       label: t('pages.settings.security.apiTokenScopeNodeAdmin'),

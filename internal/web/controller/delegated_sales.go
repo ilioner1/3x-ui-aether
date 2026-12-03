@@ -19,6 +19,7 @@ import (
 	"github.com/mhsanaei/3x-ui/v3/internal/database"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/middleware"
+	"github.com/mhsanaei/3x-ui/v3/internal/web/service/panel"
 )
 
 const salesTokenEnv = "XUI_DELEGATED_SALES_TOKEN"
@@ -35,20 +36,40 @@ func isDelegatedSalesBearer(header string) bool {
 	return subtle.ConstantTimeCompare(got[:], want[:]) == 1
 }
 
+func delegatedSalesToken(header string) bool {
+	if isDelegatedSalesBearer(header) {
+		return true
+	}
+	candidate, ok := strings.CutPrefix(header, "Bearer ")
+	if !ok || candidate == "" {
+		return false
+	}
+	row, matched := (&panel.ApiTokenService{}).MatchToken(candidate)
+	return matched && row.Scope == model.ApiScopeSales
+}
+
 func (a *delegatedController) registerSalesAPI(g *gin.RouterGroup) {
 	api := g.Group("/delegate-sales/v1")
 	api.Use(func(c *gin.Context) {
-		if !isDelegatedSalesBearer(c.GetHeader("Authorization")) {
+		if !delegatedSalesToken(c.GetHeader("Authorization")) {
 			c.AbortWithStatus(http.StatusUnauthorized)
 			return
 		}
 		c.Header("Cache-Control", "no-store")
+		c.Set("delegatedSalesAPI", true)
 	})
 	api.GET("/catalog", a.salesCatalog)
-	api.PUT("/settings", middleware.MaxBodyBytes(4096), a.saveSalesSettings)
+	api.PUT("/settings", legacySalesToken, middleware.MaxBodyBytes(4096), a.saveSalesSettings)
 	api.POST("/orders", middleware.MaxBodyBytes(4096), a.createSalesOrder)
-	api.GET("/accounts", a.salesAccounts)
-	api.PUT("/accounts/:id/quota", middleware.MaxBodyBytes(4096), a.setSalesQuota)
+	api.POST("/trials", middleware.MaxBodyBytes(4096), a.createSalesTrial)
+	api.GET("/accounts", legacySalesToken, a.salesAccounts)
+	api.PUT("/accounts/:id/quota", legacySalesToken, middleware.MaxBodyBytes(4096), a.setSalesQuota)
+}
+
+func legacySalesToken(c *gin.Context) {
+	if !isDelegatedSalesBearer(c.GetHeader("Authorization")) {
+		c.AbortWithStatus(http.StatusForbidden)
+	}
 }
 
 type salesCatalogView struct {
@@ -68,12 +89,12 @@ func (a *delegatedController) salesCatalog(c *gin.Context) {
 		return
 	}
 	view.GroupID = config.GroupID
-	if err := db.Order("id").Find(&view.Groups).Error; err != nil {
+	if err := db.Where("name <> ?", salesTrialGroup).Order("id").Find(&view.Groups).Error; err != nil {
 		pureJsonMsg(c, http.StatusInternalServerError, false, "Could not read inbound groups.")
 		return
 	}
 	plans := db.Order("quota_gib, id")
-	if isDelegatedSalesBearer(c.GetHeader("Authorization")) {
+	if c.GetBool("delegatedSalesAPI") {
 		plans = plans.Where("enabled = ?", true)
 	}
 	if err := plans.Find(&view.Plans).Error; err != nil {
@@ -123,7 +144,7 @@ func (a *delegatedController) saveSalesSettings(c *gin.Context) {
 	}
 	db := database.GetDB()
 	var available int64
-	if err := allowedDelegatedInbounds(db, body.GroupID).Count(&available).Error; err != nil {
+	if err := allowedDelegatedInbounds(db, body.GroupID).Joins("JOIN delegated_groups AS sales_group ON sales_group.id = g.group_id").Where("sales_group.name <> ?", salesTrialGroup).Count(&available).Error; err != nil {
 		pureJsonMsg(c, http.StatusInternalServerError, false, "Could not read the inbound group.")
 		return
 	}
@@ -147,6 +168,7 @@ var (
 type salesOrderRequest struct {
 	Reference string `json:"reference"`
 	PlanID    int64  `json:"planId"`
+	GroupID   int64  `json:"groupId"`
 	QuotaGiB  int64  `json:"quotaGiB"`
 	Password  string `json:"password"`
 }
@@ -173,18 +195,20 @@ func provisionSalesAccount(db *gorm.DB, request salesOrderRequest) (model.Delega
 			if err := tx.First(&admin, order.AdminID).Error; err != nil {
 				return err
 			}
-			if bcrypt.CompareHashAndPassword([]byte(admin.PasswordHash), []byte(request.Password)) != nil {
+			if (request.GroupID != 0 && admin.GroupID != request.GroupID) || bcrypt.CompareHashAndPassword([]byte(admin.PasswordHash), []byte(request.Password)) != nil {
 				return errSalesOrderConflict
 			}
 			return nil
 		}
 
-		var plan model.DelegatedSalesPlan
-		if err := tx.Where("enabled = ? AND quota_gib = ?", true, request.QuotaGiB).First(&plan, request.PlanID).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return errSalesPlanUnavailable
+		if request.PlanID != 0 {
+			var plan model.DelegatedSalesPlan
+			if err := tx.Where("enabled = ? AND quota_gib = ?", true, request.QuotaGiB).First(&plan, request.PlanID).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return errSalesPlanUnavailable
+				}
+				return err
 			}
-			return err
 		}
 		var config model.DelegatedSalesConfig
 		if err := tx.First(&config, 1).Error; err != nil {
@@ -192,6 +216,9 @@ func provisionSalesAccount(db *gorm.DB, request salesOrderRequest) (model.Delega
 				return errSalesPlanUnavailable
 			}
 			return err
+		}
+		if request.GroupID != 0 && config.GroupID != request.GroupID {
+			return errSalesPlanUnavailable
 		}
 		var available int64
 		if err := allowedDelegatedInbounds(tx, config.GroupID).Count(&available).Error; err != nil {
@@ -206,7 +233,7 @@ func provisionSalesAccount(db *gorm.DB, request salesOrderRequest) (model.Delega
 			PasswordHash: string(hash),
 			GroupID:      config.GroupID,
 			Enabled:      true,
-			QuotaBytes:   plan.QuotaGiB * delegateGiB,
+			QuotaBytes:   request.QuotaGiB * delegateGiB,
 		}
 		if err := tx.Create(&admin).Error; err != nil {
 			return err
@@ -218,7 +245,7 @@ func provisionSalesAccount(db *gorm.DB, request salesOrderRequest) (model.Delega
 
 func (a *delegatedController) createSalesOrder(c *gin.Context) {
 	var request salesOrderRequest
-	if err := c.ShouldBindJSON(&request); err != nil || request.PlanID <= 0 ||
+	if err := c.ShouldBindJSON(&request); err != nil || request.PlanID < 0 || request.GroupID < 0 || (request.PlanID == 0 && request.GroupID == 0) ||
 		request.QuotaGiB < 100 || request.QuotaGiB > 1_000_000 ||
 		!salesOrderReference.MatchString(request.Reference) ||
 		len(request.Password) < 16 || len(request.Password) > 72 {

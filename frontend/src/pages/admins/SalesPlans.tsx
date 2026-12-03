@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Button, Card, Form, Input, InputNumber, Modal, Switch, Table, Tag } from 'antd';
+import { Button, Card, Form, Input, InputNumber, Modal, Select, Switch, Table, Tag } from 'antd';
 import { HttpUtil } from '@/utils';
 
 const API = '/panel/delegated-admins/sales';
@@ -19,15 +19,16 @@ export default function SalesPlans() {
   const [form] = Form.useForm<PlanValues>();
   const [editing, setEditing] = useState<Plan | null>();
   const [saving, setSaving] = useState(false);
+  const [savingGroup, setSavingGroup] = useState(false);
   const [error, setError] = useState('');
   const catalog = useQuery({
     queryKey: ['delegated-sales-plans'],
     queryFn: async () => {
-      const result = await HttpUtil.get<{ plans: Plan[] }>(API, undefined, { silent: true });
+      const result = await HttpUtil.get<{ plans: Plan[]; groups: { ID: number; Name: string }[]; groupId: number }>(API, undefined, { silent: true });
       if (!result.success || !result.obj) {
         throw new Error(result.msg || 'Could not load sales plans');
       }
-      return result.obj.plans;
+      return result.obj;
     },
   });
 
@@ -58,13 +59,32 @@ export default function SalesPlans() {
     }
   }
 
+  async function saveGroup(groupId: number) {
+    setSavingGroup(true);
+    setError('');
+    try {
+      const result = await HttpUtil.post(API + '/settings', { groupId }, { headers: { 'Content-Type': 'application/json' } });
+      if (!result.success) setError(result.msg || 'Could not save sales group');
+      else await catalog.refetch();
+    } finally {
+      setSavingGroup(false);
+    }
+  }
+
   return (
     <Card title="Sales plans" extra={<Button onClick={() => open(null)}>Add plan</Button>}>
+            <Form.Item label="Sales inbound group" htmlFor="sales-inbound-group">
+        <Select id="sales-inbound-group" style={{ minWidth: 200 }} disabled={savingGroup || !catalog.data}
+          value={catalog.data?.groupId || undefined}
+          options={catalog.data?.groups.map(group => ({ value: group.ID, label: group.Name }))}
+          onChange={saveGroup} />
+      </Form.Item>
+      {error && editing === undefined && <p role="alert">{error}</p>}
       {catalog.isError && <p role="alert">{catalog.error.message}</p>}
       <Table<Plan>
         rowKey="id"
         loading={catalog.isPending}
-        dataSource={catalog.data}
+        dataSource={catalog.data?.plans}
         columns={[
           { title: 'Plan', dataIndex: 'name' },
           { title: 'Quota (GiB)', dataIndex: 'quotaGiB' },

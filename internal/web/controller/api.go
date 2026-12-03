@@ -49,6 +49,10 @@ func (a *APIController) checkAPIAuth(c *gin.Context) {
 	matchedScope := ""
 	if after, ok := strings.CutPrefix(c.GetHeader("Authorization"), "Bearer "); ok {
 		if row, matched := a.apiTokenService.MatchToken(after); matched {
+			if row.Scope == model.ApiScopeSales {
+				c.AbortWithStatus(http.StatusForbidden)
+				return
+			}
 			matchedScope = row.Scope
 		}
 	}

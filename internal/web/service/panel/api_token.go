@@ -55,6 +55,8 @@ func NormalizeScope(scope string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(scope)) {
 	case "", model.ApiScopeAdmin:
 		return model.ApiScopeAdmin, nil
+	case model.ApiScopeSales:
+		return model.ApiScopeSales, nil
 	case model.ApiScopeMonitor:
 		return model.ApiScopeMonitor, nil
 	case model.ApiScopeNodeSync:
@@ -62,7 +64,7 @@ func NormalizeScope(scope string) (string, error) {
 	case model.ApiScopeNodeAdmin:
 		return model.ApiScopeNodeAdmin, nil
 	default:
-		return "", common.NewError("scope must be 'admin', 'monitor', 'node-sync', or 'node-admin'")
+		return "", common.NewError("scope must be 'admin', 'monitor', 'node-sync', 'node-admin', or 'delegated-sales'")
 	}
 }
 

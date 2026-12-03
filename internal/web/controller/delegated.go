@@ -90,6 +90,7 @@ func (a *delegatedController) register(g *gin.RouterGroup) {
 	master.GET("/delegated-admins", a.admins)
 	master.GET("/delegated-admins/data", a.adminData)
 	master.GET("/delegated-admins/sales", a.salesCatalog)
+	master.POST("/delegated-admins/sales/settings", middleware.MaxBodyBytes(4096), a.saveSalesSettings)
 	master.POST("/delegated-admins/sales/plans", middleware.MaxBodyBytes(4096), a.saveSalesPlan)
 	a.registerSalesAPI(g)
 	master.POST("/delegated-admins/reset-traffic", middleware.MaxBodyBytes(4096), a.resetAdminTraffic)
@@ -157,7 +158,7 @@ func (a *delegatedController) login(c *gin.Context) {
 		hash = []byte(admin.PasswordHash)
 	}
 	valid := bcrypt.CompareHashAndPassword(hash, []byte(password)) == nil
-	if err != nil || !valid {
+	if err != nil || !valid || admin.Username == salesTrialAdmin {
 		defaultLoginLimiter.registerFailure(remote, username)
 		pureJsonMsg(c, http.StatusOK, false, "نام کاربری یا رمز معتبر نیست.")
 		return
