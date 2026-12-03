@@ -32,7 +32,7 @@ jobs:
               assert archive.testzip() is None
               names = {
                   "aether-socks-bond/" + name
-                  for name in ("README.md", "bond.py", "requirements.txt", "endpoints.example.txt", "install-service.sh", "aether_transport.py", "peers-masque.txt", "peers-wireguard.txt", "bond-panel.sh", "update-bond.py")
+                  for name in ("README.md", "bond.py", "requirements.txt", "endpoints.example.txt", "install-service.sh", "aether_transport.py", "peers-masque.txt", "peers-masque-light.txt", "peers-wireguard.txt", "bond-panel.sh", "update-bond.py")
               }
               assert set(archive.namelist()) == names
               for name in names:
