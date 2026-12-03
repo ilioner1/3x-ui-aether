@@ -378,6 +378,7 @@ async fn candidates(runtime: &Runtime) -> Result<Vec<IpAddr>> {
 }
 
 async fn discover(runtime: Arc<Runtime>) {
+    let headroom = if env::var("BOND_MASQUE_LIGHT").as_deref() == Ok("1") { 2 } else { 64 };
     let mut probes: HashMap<IpAddr, JoinHandle<()>> = HashMap::new();
     loop {
         match candidates(&runtime).await {
@@ -389,7 +390,7 @@ async fn discover(runtime: Arc<Runtime>) {
                 });
                 for peer in addresses {
                     probes.retain(|_, probe| !probe.is_finished());
-                    if probes.len() < usize::from(runtime.args.max_paths) + 64 && !probes.contains_key(&peer) {
+                    if probes.len() < usize::from(runtime.args.max_paths) + headroom && !probes.contains_key(&peer) {
                         let runtime = runtime.clone();
                         probes.insert(peer, tokio::spawn(async move {
                             if let Err(error) = connect_lane(&runtime, peer).await {

@@ -202,3 +202,12 @@ The expected result is the public egress IP of the foreign gateway.
   window. The process does not have X-UI account IDs to enforce per-user rates.
 - Distinct endpoint addresses may share one network bottleneck. There is no
   promise that all configured paths are available or give additive capacity.
+
+## Lightweight MASQUE upload profile
+
+On the Iran ingress, set `BOND_MASQUE_LIGHT=1` when pairing or installing the MASQUE client. It uses 30 packaged IPv4 candidates, up to five new connection attempts per second, four established paths, and two extra probe slots. Discovery reuses healthy connections. A gateway pairing token, its verified certificate and the Aether executable are required as for the normal MASQUE client. To supply the local gateway transport for masque-dsr use:
+
+```sh
+sudo env BOND_MASQUE_LIGHT=1 BOND_LISTEN_PORT=4448 bash install-service.sh pair
+```
+Use the same BOND_INSTANCE as the existing client when updating an instance. Pairing restarts that client. For DSR, configure a TCP Xray inbound on Netherlands and advertise the service IPv4 routed to the Iran ingress at the same TCP port. The loopback port 4448 is for the inter-server transport.

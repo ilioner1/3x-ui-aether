@@ -175,7 +175,15 @@ case "$role" in
             exit 2
         fi
         listen_port=${listen_override:-1080}
-        args="client --url $2 --socks-port $listen_port --max-paths 500"
+        max_paths=500
+        probe_rate=4
+        profile_env=
+        if [[ $warp_mode == masque && ${BOND_MASQUE_LIGHT:-0} == 1 ]]; then
+            max_paths=4
+            probe_rate=5
+            profile_env=Environment=BOND_MASQUE_LIGHT=1
+        fi
+        args="client --url $2 --socks-port $listen_port --max-paths $max_paths"
         if [[ -n ${3:-} && $3 != - ]]; then
             openssl x509 -in "$3" -noout
             ca=$3
@@ -246,13 +254,20 @@ if [[ -n $ca ]]; then
 fi
 if [[ -n $warp_mode ]]; then
     peer_file="$service_dir/peers-$warp_mode.txt"
-    if [[ -n $endpoints ]]; then
+    if [[ -n ${profile_env:-} ]]; then
+        peer_file="$service_dir/peers-masque-light.txt"
+        if [[ -n $endpoints ]]; then
+            echo "The light profile uses its packaged 30-peer list." >&2
+            exit 2
+        fi
+        install -m 0644 "$source_dir/peers-masque-light.txt" "$peer_file"
+    elif [[ -n $endpoints ]]; then
         install -m 0644 "$endpoints" "$peer_file"
     elif [[ ! -s $peer_file ]]; then
         install -m 0644 "$source_dir/peers-$warp_mode.txt" "$peer_file"
     fi
     install -m 0755 "$aether_binary" "$service_dir/aether"
-    args+=" --endpoints $peer_file --probe-rate 4"
+    args+=" --endpoints $peer_file --probe-rate $probe_rate"
 elif [[ -n $endpoints ]]; then
     install -m 0644 "$endpoints" "$service_dir/endpoints.txt"
     args+=" --endpoints $service_dir/endpoints.txt --probe-rate 50"
@@ -277,6 +292,7 @@ DynamicUser=yes
 StateDirectory=aether-bond-$role$suffix
 StateDirectoryMode=0700
 WorkingDirectory=$service_dir
+${profile_env:-}
 $credentials
 $capabilities
 ExecStart=$service_dir/.venv/bin/python -u $service_dir/bond.py $args
