@@ -740,7 +740,7 @@ async fn main() -> io::Result<()> {
     let mut bound = Vec::new();
     for mut item in listeners {
         if meter.is_some() {
-            if let Auth::Protocol(p)=&item.auth{require(p.user.as_ref().is_none_or(|u|!u.email.is_empty()))?;}
+            if let Auth::Protocol(p)=&item.auth{require(p.users.iter().all(|u|!u.email.is_empty()))?;}
             if let Auth::Vless(keys) | Auth::Trojan(keys) = &item.auth {
                 require(keys.iter().all(|k| !k.account.email.is_empty()))?;
             }

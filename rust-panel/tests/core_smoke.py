@@ -258,12 +258,24 @@ def check(root, echo, core, xray):
     original = config["inbounds"][0]
     import base64
     import copy
+    second=str(uuid.uuid4())
     send = {"address":HOST,"port":vless,"users":[{"id":str(USER),"security":"aes-128-gcm"}]}
     client["outbounds"][0] = {"protocol":"vmess","settings":{"vnext":[send]}}
-    config["inbounds"][0] = inbound("vmess",vless,{"clients":[{"id":str(USER)}]})
+    config["inbounds"][0] = inbound("vmess",vless,{"clients":[{"id":second},{"id":str(USER)}]})
     with running(core,config,root):
         through_xray()
-    print("PASS Xray -> Rust VMess AEAD",flush=True)
+        send["users"][0]["id"]=second
+        through_xray()
+        echo.contacted.clear()
+        send["users"][0]["id"]=str(uuid.uuid4())
+        try:
+            through_xray()
+        except (ConnectionResetError, EOFError, AssertionError):
+            pass
+        else:
+            raise AssertionError("unknown VMess identity accepted")
+        assert not echo.contacted.wait(0.2)
+    print("PASS Xray -> Rust VMess AEAD two accounts and rejection",flush=True)
     flow="xtls-rprx-vision"
     send["users"]=[{"id":str(USER),"flow":flow,"encryption":"none"}]
     client["outbounds"][0]={"protocol":"vless","settings":{"vnext":[send]},
@@ -271,6 +283,7 @@ def check(root, echo, core, xray):
         "certificates":[{"certificateFile":str(cert),"usage":"verify"}]}}}
     item=copy.deepcopy(original)
     item["settings"]["clients"][0]["flow"]=flow
+    item["settings"]["clients"].insert(0,{"id":second,"flow":flow})
     item["streamSettings"]=tls
     config["inbounds"][0]=item
     with running(core,config,root):
@@ -292,11 +305,14 @@ def check(root, echo, core, xray):
         client["outbounds"][0]["streamSettings"]={"network":"tcp","security":"reality","realitySettings":{
             "serverName":"localhost","password":b64(pub),"publicKey":b64(pub),"shortId":sid,"fingerprint":"chrome"}}
         for mode in [flow,""]:
-            item["settings"]["clients"][0]["flow"]=mode
+            for user in item["settings"]["clients"]: user["flow"]=mode
             send["users"][0]["flow"]=mode
             with running(core,config,root):
                 through_xray()
-            print("PASS Xray -> Rust REALITY",mode,flush=True)
+                send["users"][0]["id"]=second
+                through_xray()
+                send["users"][0]["id"]=str(USER)
+            print("PASS Xray -> Rust REALITY two accounts",mode,flush=True)
     finally:
         dest_proc.terminate()
         dest_proc.wait(timeout=5)

@@ -4,7 +4,7 @@ use shoes::panel_adapter::{Handler,Session};
 
 pub struct Protocol {
     handler: Option<Handler>,
-    pub user: Option<Arc<Account>>,
+    pub users: Vec<Arc<Account>>,
 }
 pub fn needed(i:&Value)->bool{
     i["protocol"]=="vmess" || i["streamSettings"]["security"]=="reality" ||
@@ -27,19 +27,26 @@ impl Protocol {
         let protocol=string(&i["protocol"])?;
         require(matches!(protocol,"vless"|"vmess"))?;
         let clients=list(&settings["clients"])?;
-        require(clients.len()<=1)?;
+        require(clients.len()<=if protocol=="vmess"{256}else{4096})?;
         let mut vision=false;
-        let (id,user)=if let Some(c)=clients.first(){
+        let mut users=Vec::new();
+        let mut ids=Vec::new();
+        let mut unique=std::collections::HashSet::new();
+        for c in clients {
             fields(c,&["id","email","flow","level","alterId","security"])?;
             require(c["alterId"].is_null()||c["alterId"]==0)?;
             require(c["security"].is_null()||c["security"]=="auto")?;
             let id=string(&c["id"])?;
-            uuid::Uuid::parse_str(id).map_err(|_|invalid())?;
+            let key=*uuid::Uuid::parse_str(id).map_err(|_|invalid())?.as_bytes();
+            require(unique.insert(key))?;
+            ids.push(key);
+            if !users.is_empty(){require(vision==(c["flow"]=="xtls-rprx-vision"))?;}
             vision=c["flow"]=="xtls-rprx-vision";
             require((vision&&protocol=="vless")||c["flow"].is_null()||c["flow"]=="")?;
-            (id,Some(Arc::new(Account{inbound:string(&i["tag"])?.into(),email:c["email"].as_str().unwrap_or("").into(),
-                credential:sha2::Sha256::digest(id.as_bytes()).into(),vless:true})))
-        }else{("00000000-0000-4000-a000-000000000000",None)};
+            users.push(Arc::new(Account{inbound:string(&i["tag"])?.into(),email:c["email"].as_str().unwrap_or("").into(),
+                credential:sha2::Sha256::digest(id.as_bytes()).into(),vless:true}));
+        }
+        let id=clients.first().and_then(|c|c["id"].as_str()).unwrap_or("00000000-0000-4000-a000-000000000000");
         let mut inner=json!({"type":protocol,"user_id":id,"udp_enabled":false});
         if protocol=="vmess"{inner["cipher"]="any".into();}
         let outer=match stream["security"].as_str().unwrap_or("none"){
@@ -80,17 +87,17 @@ impl Protocol {
             _=>return Err(invalid()),
         };
         let raw=json!([{"address":bind.to_string(),"protocol":outer}]).to_string();
-        let h=Handler::parse(&raw).map_err(|e|{
+        let h=Handler::parse(&raw,ids,protocol=="vmess").map_err(|e|{
             if std::env::var_os("XUI_DIAGNOSTIC").is_some(){eprintln!("Protocol setup: {:?}",e.kind());}
             invalid()
         })?;
-        Ok(Self{handler:user.as_ref().map(|_|h),user})
+        Ok(Self{handler:(!users.is_empty()).then_some(h),users})
     }
 
     pub async fn run(&self,s:TcpStream,l:&Listener,end:tokio::time::Instant)->io::Result<()>{
         let h=self.handler.as_ref().ok_or_else(invalid)?;
-        let user=self.user.as_ref().ok_or_else(invalid)?;
-        let session=tokio::time::timeout_at(end,h.accept(s)).await??;
+        let (session,index)=tokio::time::timeout_at(end,h.accept(s)).await??;
+        let user=self.users.get(index).ok_or_else(invalid)?;
         let Session::TcpForward{remote_location,mut stream,connection_success_response,initial_remote_data,..}=session else{return Err(invalid());};
         let dest=Target{host:remote_location.address().to_string(),port:remote_location.port()};
         let meter=l.meter.as_ref().map(|m|(m,user));
