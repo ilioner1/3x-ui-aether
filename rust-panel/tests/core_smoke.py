@@ -126,6 +126,19 @@ def check(root, echo, core, xray):
         rejected(trojan, b"0" * 56 + thead[56:])
         assert not echo.contacted.is_set()
         transfer(vless, vhead, b"\0\0", payload)
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as peer, socket.create_connection((HOST,vless),timeout=5) as c:
+            peer.bind((HOST,0))
+            peer.settimeout(3)
+            c.sendall(b"\0"+USER.bytes+b"\0\2"+struct.pack("!H",peer.getsockname()[1])+dest[:-2])
+            with c.makefile("rb") as f:
+                assert f.read(2)==bytes(2)
+                for packet in (b"udp",bytes(range(256))*5):
+                    c.sendall(struct.pack("!H",len(packet))+packet)
+                    msg,addr=peer.recvfrom(65536)
+                    assert msg==packet
+                    peer.sendto(msg[::-1],addr)
+                    assert f.read(2)==struct.pack("!H",len(msg)) and f.read(len(msg))==msg[::-1]
+        print("PASS VLESS UDP framing and full-duplex payloads",flush=True)
         transfer(trojan, thead, b"", payload)
         transfer(mixed, http, b"HTTP/1.1 200 Connection Established\r\n\r\n", payload)
         client = {

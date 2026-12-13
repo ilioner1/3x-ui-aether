@@ -311,12 +311,15 @@ async fn request(
     s: &mut (impl AsyncRead + AsyncWrite + Unpin),
     auth: &Auth,
     account: &mut Option<Arc<Account>>,
+    datagram:&mut bool,
 ) -> io::Result<(Target, &'static [u8])> {
     match auth {
         Auth::Vless(keys) => {
             require(s.read_u8().await? == 0)?;
             authenticate(s, keys, account, 16).await?;
-            require(s.read_u16().await? == 1)?;
+            let command=s.read_u16().await?;
+            require(matches!(command,1|2))?;
+            *datagram=command==2;
             Ok((target(s, true).await?, &[0, 0]))
         }
         Auth::Trojan(keys) => {
@@ -348,18 +351,9 @@ async fn request(
     }
 }
 
-async fn dial(dest: Target, exit: Exit) -> io::Result<TcpStream> {
-    require(dest.port != 0)?;
-    let proxy = match exit {
-        Exit::Deny => return Err(io::ErrorKind::PermissionDenied.into()),
-        Exit::Public => return policy::direct(&dest).await,
-        Exit::Direct => return TcpStream::connect((dest.host.as_str(), dest.port)).await,
-        Exit::Socks(addr) => addr,
-    };
-    let mut s = TcpStream::connect(proxy).await?;
-    s.write_all(&[5, 1, 0]).await?;
-    require(s.read_u16().await? == 0x0500)?;
-    let mut req = vec![5, 1, 0];
+#[path="xui-core/udp.rs"]
+mod udp;
+fn encode_target(req:&mut Vec<u8>,dest:&Target)->io::Result<()>{
     match dest.host.parse::<IpAddr>() {
         Ok(IpAddr::V4(ip)) => {
             req.push(1);
@@ -376,6 +370,21 @@ async fn dial(dest: Target, exit: Exit) -> io::Result<TcpStream> {
         }
     }
     req.extend(dest.port.to_be_bytes());
+    Ok(())
+}
+async fn dial(dest: Target, exit: Exit) -> io::Result<TcpStream> {
+    require(dest.port != 0)?;
+    let proxy = match exit {
+        Exit::Deny => return Err(io::ErrorKind::PermissionDenied.into()),
+        Exit::Public => return policy::direct(&dest).await,
+        Exit::Direct => return TcpStream::connect((dest.host.as_str(), dest.port)).await,
+        Exit::Socks(addr) => addr,
+    };
+    let mut s = TcpStream::connect(proxy).await?;
+    s.write_all(&[5, 1, 0]).await?;
+    require(s.read_u16().await? == 0x0500)?;
+    let mut req = vec![5, 1, 0];
+    encode_target(&mut req,&dest)?;
     s.write_all(&req).await?;
     require(s.read_u16().await? == 0x0500 && s.read_u8().await? == 0)?;
     target(&mut s, false).await?;
@@ -670,25 +679,27 @@ async fn relay(
     deadline: tokio::time::Instant,
 ) -> io::Result<()> {
     let mut user = None;
-    let (mut client, mut remote, user) = tokio::time::timeout_at(deadline, async move {
+    let (mut client, remote, user) = tokio::time::timeout_at(deadline, async move {
+        let mut datagram=false;
         let (dest, response) = if let Auth::Shadowsocks(users) = &listener.auth {
             let (decrypted, dest, account) = users.accept(client).await?;
             client = decrypted;
             user = Some(account);
             (dest, &[] as &[u8])
         } else {
-            request(&mut client, &listener.auth, &mut user).await?
+            request(&mut client, &listener.auth, &mut user,&mut datagram).await?
         };
         if let Some((meter, person)) = listener.meter.as_ref().zip(user.as_ref()) {
             meter.admit(person, true, 0).await?;
         }
         let exit=checked_exit(listener,&dest.host)?;
-        let remote = dial(dest, exit).await?;
+        let remote=if datagram{Err(udp::Association::open(dest,exit).await?)}else{Ok(dial(dest,exit).await?)};
         client.write_all(response).await?;
         Ok::<_, io::Error>((client, remote, user))
     })
     .await??;
     let account = listener.meter.as_ref().zip(user.as_ref());
+    let mut remote=match remote{Ok(s)=>s,Err(udp)=>return udp.run(client,account,listener.deny_torrent).await};
     if account.is_none() && !listener.deny_torrent {
         copy_bidirectional(&mut client, &mut remote).await?;
     } else {
