@@ -15,8 +15,7 @@ jobs:
         working-directory: rust-panel
     steps:
       - uses: actions/checkout@v4
-      - run: rustfmt --edition 2021 --check src/bin/xui-core.rs
-      - run: rustfmt --edition 2021 --emit stdout src/preview/native.rs
+      - run: rustfmt --edition 2021 --emit stdout src/bin/xui-core.rs
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust-panel

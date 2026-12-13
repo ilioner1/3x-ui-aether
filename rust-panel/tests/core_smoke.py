@@ -212,6 +212,19 @@ def check(root, echo, core, xray):
             through_xray()
         print("PASS Xray -> Rust", name, opts)
     config["inbounds"][0].pop("streamSettings")
+    original = config["inbounds"][0]
+    for cipher in ["aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305"]:
+        config["inbounds"][0] = inbound("shadowsocks", vless, {"method": cipher, "clients": [
+            {"password": "test-only-one", "email": "one"},
+            {"password": PASSWORD, "email": "two"},
+        ]})
+        client["outbounds"][0] = {"protocol": "shadowsocks", "settings": {"servers": [
+            {"address": HOST, "port": vless, "method": cipher, "password": PASSWORD}
+        ]}}
+        with running(core, config, root):
+            through_xray()
+        print("PASS Xray -> Rust Shadowsocks", cipher)
+    config["inbounds"][0] = original
     echo.contacted.clear()
     config["outbounds"].append({"tag": "missing", "protocol": "socks", "settings": {
         "servers": [{"address": HOST, "port": dead}]}})

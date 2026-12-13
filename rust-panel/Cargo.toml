@@ -6,6 +6,7 @@ publish = false
 default-run = "xui-rust-panel"
 
 [dependencies]
+shadowsocks = { version = "1.24", default-features = false, features = ["aead-cipher","security-replay-attack-detect"] }
 maud = "0.27"
 h2 = "0.4"
 httparse = "1"

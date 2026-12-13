@@ -125,7 +125,7 @@ pub(crate) fn create(db: &mut Connection, binary: &Path, input: CreateClient, no
                 if client.id.is_empty() { client.id = uuid()?; }
                 ("id", &client.id)
             }
-            "trojan" | "masque" => {
+            "trojan" | "masque" | "shadowsocks" => {
                 if client.password.is_empty() { client.password = uuid()?.replace('-', ""); }
                 ("password", &client.password)
             }

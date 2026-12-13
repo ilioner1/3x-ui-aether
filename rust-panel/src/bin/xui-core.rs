@@ -70,7 +70,10 @@ struct Credential {
     key: Vec<u8>,
     account: Arc<Account>,
 }
+#[path="xui-core/shadows.rs"]
+mod shadows;
 enum Auth {
+    Shadowsocks(shadows::Users),
     Socks,
     Http,
     Mixed,
@@ -200,6 +203,7 @@ fn configure(config: &Value) -> io::Result<Vec<Listener>> {
         let settings = &i["settings"];
         let auth = match string(&i["protocol"])? {
             "vless" => Auth::Vless(credentials(settings, true, tag)?),
+            "shadowsocks"=> Auth::Shadowsocks(shadows::Users::parse(settings,tag,bind)?),
             "trojan" => Auth::Trojan(credentials(settings, false, tag)?),
             p @ ("socks" | "mixed" | "http") => {
                 require(bind.ip().is_loopback())?;
@@ -651,8 +655,15 @@ async fn relay(
     deadline: tokio::time::Instant,
 ) -> io::Result<()> {
     let mut user = None;
-    let mut remote = tokio::time::timeout_at(deadline, async {
-        let (dest, response) = request(&mut client, &listener.auth, &mut user).await?;
+    let (mut client,mut remote,user) = tokio::time::timeout_at(deadline, async move {
+        let (dest,response)=if let Auth::Shadowsocks(users)=&listener.auth {
+            let (decrypted,dest,account)=users.accept(client).await?;
+            client=decrypted;
+            user=Some(account);
+            (dest,&[] as &[u8])
+        } else {
+            request(&mut client,&listener.auth,&mut user).await?
+        };
         if let Some((meter, person)) = listener.meter.as_ref().zip(user.as_ref()) {
             meter.admit(person, true, 0).await?;
         }
@@ -667,7 +678,7 @@ async fn relay(
         }
         let remote = dial(dest, exit).await?;
         client.write_all(response).await?;
-        Ok::<_, io::Error>(remote)
+        Ok::<_, io::Error>((client,remote,user))
     })
     .await??;
     let account = listener.meter.as_ref().zip(user.as_ref());
