@@ -3,8 +3,10 @@ name = "xui-rust-panel"
 version = "0.1.0"
 edition = "2021"
 publish = false
+default-run = "xui-rust-panel"
 
 [dependencies]
+uuid = "1"
 axum = "0.8"
 bcrypt = "0.17"
 data-encoding = "2"
@@ -17,7 +19,7 @@ sha2 = "0.10"
 sha1 = "0.10"
 subtle = "2"
 tempfile = "3"
-tokio = { version = "1", features = ["rt", "net", "sync", "signal", "time", "macros"] }
+tokio = { version = "1", features = ["rt", "io-util", "net", "sync", "signal", "time", "macros"] }
 tower-http = { version = "0.6", features = ["fs"] }
 url = "2"
 

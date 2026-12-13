@@ -15,6 +15,7 @@ jobs:
         working-directory: rust-panel
     steps:
       - uses: actions/checkout@v4
+      - run: rustfmt --edition 2021 --emit stdout src/bin/xui-core.rs
       - run: cargo test --all-targets
       - run: cargo build --release
       - name: Smoke test against the Xray from the existing panel release
@@ -26,6 +27,10 @@ jobs:
           echo "$LEGACY_SHA256  $RUNNER_TEMP/legacy.tar.gz" | sha256sum --check
           tar -xf "$RUNNER_TEMP/legacy.tar.gz" -C "$RUNNER_TEMP"
           python3 tests/runtime_smoke.py target/release/xui-rust-panel "$RUNNER_TEMP/x-ui/bin/xray-linux-amd64"
+      - name: Verify native Rust transport and SQLite supervisor integration
+        run: |
+          python3 tests/core_smoke.py target/release/xui-core "$RUNNER_TEMP/x-ui/bin/xray-linux-amd64"
+          python3 tests/runtime_smoke.py target/release/xui-rust-panel target/release/xui-core
       - uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
@@ -39,11 +44,11 @@ jobs:
             "$RUNNER_TEMP/x-ui/x-ui" ../internal/web/dist ../internal/web/service/config.json
       - run: |
           mkdir -p package
-          cp target/release/xui-rust-panel README.md package/
+          cp target/release/xui-rust-panel target/release/xui-core README.md package/
           cp -a ../internal/web/dist package/frontend-dist
           test -s package/frontend-dist/index.html
           test -s package/frontend-dist/login.html
-          tar -czf xui-rust-panel-preview-linux-x86_64.tar.gz -C package xui-rust-panel README.md frontend-dist
+          tar -czf xui-rust-panel-preview-linux-x86_64.tar.gz -C package xui-rust-panel xui-core README.md frontend-dist
           sha256sum xui-rust-panel-preview-linux-x86_64.tar.gz > xui-rust-panel-preview-linux-x86_64.tar.gz.sha256
       - uses: actions/upload-artifact@v4
         with:
