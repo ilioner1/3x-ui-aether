@@ -65,6 +65,9 @@ impl Protocol {
                 require(r["xver"].is_null()||r["xver"]==0)?;
                 for k in ["minClientVer","maxClientVer"] {require(r[k].is_null()||r[k]=="")?;}
                 let dest=string(r.get("target").unwrap_or(&r["dest"]))?;
+                let (hostname,port)=dest.rsplit_once(':').ok_or_else(invalid)?;
+                require(!hostname.is_empty()&&hostname.parse::<IpAddr>().is_err()&&
+                    hostname.bytes().all(|b|b.is_ascii_alphanumeric()||b".-".contains(&b))&&port.parse::<u16>().is_ok_and(|v|v!=0))?;
                 require(r.get("dest").is_none()||r["dest"]==dest)?;
                 let mut target=json!({"private_key":string(&r["privateKey"])?,"short_ids":list(&r["shortIds"])?,
                     "dest":dest,"vision":vision,"protocol":inner});

@@ -288,7 +288,7 @@ def check(root, echo, core, xray):
         with wait_ready(dest_proc,dest_port):
             pass
         item["streamSettings"]={"network":"tcp","security":"reality","realitySettings":{
-            "serverNames":["localhost"],"privateKey":b64(priv),"target":f"{HOST}:{dest_port}","shortIds":[sid]}}
+            "serverNames":["localhost"],"privateKey":b64(priv),"target":f"localhost:{dest_port}","shortIds":[sid]}}
         client["outbounds"][0]["streamSettings"]={"network":"tcp","security":"reality","realitySettings":{
             "serverName":"localhost","password":b64(pub),"publicKey":b64(pub),"shortId":sid,"fingerprint":"chrome"}}
         for mode in [flow,""]:
