@@ -6,6 +6,7 @@ publish = false
 default-run = "xui-rust-panel"
 
 [dependencies]
+shoes = { path = "vendor/shoes" }
 shadowsocks = { version = "1.24", default-features = false, features = ["aead-cipher","security-replay-attack-detect"] }
 maud = "0.27"
 h2 = "0.4"
@@ -38,3 +39,24 @@ nix = { version = "0.29", features = ["signal", "fs"] }
 [dev-dependencies]
 tokio = { version = "1", features = ["macros"] }
 tower = { version = "0.5", features = ["util"] }
+
+[patch.crates-io]
+# REALITY patches on stable rustls: reality/0.23.46-f04804fa1334. Pins the patched commit, not the branch.
+rustls = { git = "https://github.com/cfal/rustls", rev = "f1a23c187330386e9e7f14a21dbae368034dc430" }
+blake3 = { git = "https://github.com/cfal/BLAKE3", rev = "965662a46e25fbc2adaffe9891989c08e3d4930d" }
+# Bounds buffered H3 frames before payload reads and skips unknown frames incrementally.
+h3 = { git = "https://github.com/cfal/h3", rev = "0044d8a618c6e85c6dc300fec0ddfaa655ac1bb7" }
+h3-quinn = { git = "https://github.com/cfal/h3", rev = "0044d8a618c6e85c6dc300fec0ddfaa655ac1bb7" }
+# Preserves transport failover, bounded receive progress and scoped DoH driver retirement.
+hickory-net = { git = "https://github.com/cfal/hickory-dns", rev = "93435e55f102ee637eadca89126be85931a804f3" }
+hickory-proto = { git = "https://github.com/cfal/hickory-dns", rev = "93435e55f102ee637eadca89126be85931a804f3" }
+hickory-resolver = { git = "https://github.com/cfal/hickory-dns", rev = "93435e55f102ee637eadca89126be85931a804f3" }
+# Preserves TCP ACK sequences during retransmission.
+smoltcp = { git = "https://github.com/cfal/smoltcp", rev = "8b79b32f2f054b0b584cb5b1712f28cd295ec4f8" }
+# Releases handle_incoming locks before I/O, keeps persistent keepalive active after expiry,
+# preserves handshake confirmation and session ordering, and ignores cookie reply send errors.
+gotatun = { git = "https://github.com/cfal/gotatun", rev = "9e8358258197662ff328854369b881b0dd3c35ef" }
+
+
+[profile.test]
+debug=0
