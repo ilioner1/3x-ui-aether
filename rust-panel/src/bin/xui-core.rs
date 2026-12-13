@@ -26,7 +26,7 @@ fn addr(host: &Value, port: &Value) -> io::Result<SocketAddr> {
 #[derive(Clone,Copy)]
 enum Exit { Deny, Direct, Socks(SocketAddr) }
 enum Auth { Socks, Http, Mixed, Vless(Vec<Vec<u8>>), Trojan(Vec<Vec<u8>>) }
-struct Listener { bind: SocketAddr, auth: Auth, exit: Exit }
+struct Listener { transport:Transport, bind: SocketAddr, auth: Auth, exit: Exit }
 
 fn credentials(settings: &Value, vless: bool) -> io::Result<Vec<Vec<u8>>> {
     fields(settings,&["clients","decryption"])?;
@@ -84,11 +84,7 @@ fn configure(config: &Value) -> io::Result<Vec<Listener>> {
     for i in list(&config["inbounds"])? {
         fields(i,&["tag","listen","port","protocol","settings","streamSettings"])?;
         let bind=addr(&i["listen"],&i["port"])?;
-        if let Some(stream)=i.get("streamSettings") {
-            fields(stream,&["network","security"])?;
-            require(matches!(stream["network"].as_str(),Some("raw"|"tcp")))?;
-            require(stream["security"].is_null() || stream["security"]=="none")?;
-        }
+        let transport=i.get("streamSettings").map(transport).transpose()?.unwrap_or_default();
         let settings=&i["settings"];
         let auth=match string(&i["protocol"])? {
             "vless"=>Auth::Vless(credentials(settings,true)?),
@@ -104,14 +100,14 @@ fn configure(config: &Value) -> io::Result<Vec<Listener>> {
         };
         let tag=string(&i["tag"])?;
         require(tags.insert(tag))?;
-        result.push(Listener{bind,auth,exit:rules.get(tag).copied().unwrap_or(default)});
+        result.push(Listener{transport,bind,auth,exit:rules.get(tag).copied().unwrap_or(default)});
     }
     require(!result.is_empty())?;
     Ok(result)
 }
 
 struct Target { host:String, port:u16 }
-async fn target(s:&mut TcpStream,vless:bool)->io::Result<Target> {
+async fn target(s:&mut (impl AsyncRead+AsyncWrite+Unpin),vless:bool)->io::Result<Target> {
     let port=if vless {s.read_u16().await?} else {0};
     let kind=s.read_u8().await?;
     let host=match (kind,vless) {
@@ -128,7 +124,7 @@ async fn target(s:&mut TcpStream,vless:bool)->io::Result<Target> {
     let port=if vless {port} else {s.read_u16().await?};
     Ok(Target{host,port})
 }
-async fn http(s:&mut TcpStream)->io::Result<Target>{
+async fn http(s:&mut (impl AsyncRead+AsyncWrite+Unpin))->io::Result<Target>{
     let mut header=vec![b'C'];
     while !header.ends_with(b"\r\n\r\n") {
         require(header.len()<8192)?;
@@ -142,14 +138,14 @@ async fn http(s:&mut TcpStream)->io::Result<Target>{
     let host=url::Host::parse(name).map_err(|_|invalid())?.to_string();
     Ok(Target{host:host.trim_matches(['[',']']).to_owned(),port:port.parse().map_err(|_|invalid())?})
 }
-async fn authenticate(s:&mut TcpStream,keys:&[Vec<u8>],len:usize)->io::Result<()>{
+async fn authenticate(s:&mut (impl AsyncRead+AsyncWrite+Unpin),keys:&[Vec<u8>],len:usize)->io::Result<()>{
     let mut input=vec![0;len];
     s.read_exact(&mut input).await?;
     let mut found=0;
     for key in keys { found |= input.ct_eq(key).unwrap_u8(); }
     require(found==1)
 }
-async fn request(s:&mut TcpStream,auth:&Auth)->io::Result<(Target,&'static [u8])>{
+async fn request(s:&mut (impl AsyncRead+AsyncWrite+Unpin),auth:&Auth)->io::Result<(Target,&'static [u8])>{
     match auth {
         Auth::Vless(keys)=>{
             require(s.read_u8().await?==0)?;
@@ -209,8 +205,112 @@ async fn dial(dest:Target,exit:Exit)->io::Result<TcpStream>{
     target(&mut s,false).await?;
     Ok(s)
 }
-async fn relay(mut client:TcpStream,listener:&Listener)->io::Result<()>{
-    let mut remote=tokio::time::timeout(Duration::from_secs(15),async {
+use tokio::io::{AsyncRead,AsyncWrite};
+use tokio_rustls::{TlsAcceptor,rustls::{ServerConfig,pki_types::{CertificateDer,PrivateKeyDer,pem::PemObject}}};
+use tokio_tungstenite::tungstenite::{Message,handshake::server::{Request,Response,ErrorResponse}};
+use futures_util::{StreamExt,SinkExt};
+
+trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T:AsyncRead+AsyncWrite+Unpin+Send> Duplex for T {}
+type Channel=Box<dyn Duplex>;
+
+#[derive(Default)]
+struct Transport {
+    tls:Option<TlsAcceptor>,
+    ws:Option<String>,
+}
+fn transport(stream:&Value)->io::Result<Transport>{
+    fields(stream,&["network","security","tlsSettings","wsSettings"])?;
+    let mut transport=Transport::default();
+    match stream["network"].as_str() {
+        Some("raw"|"tcp") if stream["wsSettings"].is_null()=>{},
+        Some("ws")=>{
+            let ws=&stream["wsSettings"];
+            fields(ws,&["path"])?;
+            let path=string(&ws["path"])?;
+            require(path.starts_with('/') && !path.contains(['?','#']))?;
+            transport.ws=Some(path.to_owned());
+        }
+        _=>return Err(invalid()),
+    }
+    if stream["security"]=="tls" {
+        let tls=&stream["tlsSettings"];
+        fields(tls,&["certificates","alpn"])?;
+        let [cert]=list(&tls["certificates"])?.as_slice() else {return Err(invalid())};
+        fields(cert,&["certificateFile","keyFile"])?;
+        let chain=CertificateDer::pem_file_iter(string(&cert["certificateFile"])?)
+            .map_err(|_|invalid())?.collect::<Result<Vec<_>,_>>().map_err(|_|invalid())?;
+        let key=PrivateKeyDer::from_pem_file(string(&cert["keyFile"])?).map_err(|_|invalid())?;
+        let mut cfg=ServerConfig::builder().with_no_client_auth().with_single_cert(chain,key).map_err(|_|invalid())?;
+        if let Some(alpn)=tls.get("alpn"){
+            for protocol in list(alpn)? {
+                let name=string(protocol)?;
+                require(transport.ws.is_none() || name=="http/1.1")?;
+                require(name.len()<=255)?;
+                cfg.alpn_protocols.push(name.as_bytes().to_vec());
+            }
+        }
+        transport.tls=Some(TlsAcceptor::from(Arc::new(cfg)));
+    } else {
+        require(stream["tlsSettings"].is_null() && (stream["security"].is_null() || stream["security"]=="none"))?;
+    }
+    Ok(transport)
+}
+
+async fn handle(client:TcpStream,listener:&Listener)->io::Result<()> {
+    let deadline=tokio::time::Instant::now()+Duration::from_secs(15);
+    let client:Channel=if let Some(tls)=&listener.transport.tls {
+        Box::new(tokio::time::timeout_at(deadline,tls.accept(client)).await??)
+    } else {Box::new(client)};
+    let Some(path)=listener.transport.ws.as_deref() else {
+        return relay(client,listener,deadline).await;
+    };
+    let verify=|req:&Request,res:Response| {
+        if req.uri().path()==path { Ok(res) } else {
+            let mut error=ErrorResponse::new(None);
+            *error.status_mut()=tokio_tungstenite::tungstenite::http::StatusCode::NOT_FOUND;
+            Err(error)
+        }
+    };
+    let mut cfg=tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+    cfg.max_message_size=Some(1024*1024);
+    cfg.max_frame_size=cfg.max_message_size;
+    cfg.write_buffer_size=8192;
+    let ws=tokio::time::timeout_at(deadline,tokio_tungstenite::accept_hdr_async_with_config(client,verify,Some(cfg)))
+        .await?.map_err(|_|invalid())?;
+    let (mut sender,mut receiver)=ws.split();
+    let (inner,wire)=tokio::io::duplex(32768);
+    let (mut reader,mut writer)=tokio::io::split(wire);
+    let receive=async {
+        while let Some(frame)=receiver.next().await {
+            match frame.map_err(|_|invalid())? {
+                Message::Binary(bytes)=>writer.write_all(&bytes).await?,
+                Message::Close(_)=>break,
+                Message::Ping(_)|Message::Pong(_)=>{},
+                _=>return Err(invalid()),
+            }
+        }
+        writer.shutdown().await
+    };
+    let send=async {
+        let mut buf=[0;16384];
+        loop {
+            let n=reader.read(&mut buf).await?;
+            if n==0 {break}
+            sender.send(Message::binary(buf[..n].to_vec())).await.map_err(|_|invalid())?;
+        }
+        sender.close().await.map_err(|_|invalid())
+    };
+    // The relay owns the inner stream. Drain its final response after EOF.
+    let forward=relay(Box::new(inner),listener,deadline);
+    tokio::select! {
+        result=receive=>result,
+        result=async {tokio::try_join!(forward,send).map(|_|())}=>result,
+    }
+}
+
+async fn relay(mut client:Channel,listener:&Listener,deadline:tokio::time::Instant)->io::Result<()>{
+    let mut remote=tokio::time::timeout_at(deadline,async {
         let (dest,response)=request(&mut client,&listener.auth).await?;
         let remote=dial(dest,listener.exit).await?;
         client.write_all(response).await?;
@@ -239,16 +339,18 @@ async fn main()->io::Result<()> {
         let slots=slots.clone();
         tasks.spawn(async move {
             loop {
-                let (client,_)=socket.accept().await?;
+                let (client,_)=match socket.accept().await {
+                    Ok(pair)=>pair,
+                    Err(e)=>return Err::<(),_>(e),
+                };
                 let Ok(permit)=slots.clone().try_acquire_owned() else {continue};
                 let listener=listener.clone();
                 tokio::spawn(async move {
                     let _permit=permit;
-                    let _=relay(client,&listener).await;
+                    let _=handle(client,&listener).await;
                 });
             }
-            #[allow(unreachable_code)]
-            Ok::<(),io::Error>(())
+
         });
     }
     tasks.join_next().await.ok_or_else(invalid)?.map_err(io::Error::other)?

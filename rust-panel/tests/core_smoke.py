@@ -1,6 +1,9 @@
 """Local data-plane compatibility and fail-closed checks."""
+import concurrent.futures
 import contextlib
 import hashlib
+import ssl
+import os
 import json
 import pathlib
 import socket
@@ -56,6 +59,48 @@ def rejected(port, header):
             pass
 
 
+class SocksMarker(socketserver.StreamRequestHandler):
+    def handle(self):
+        self.request.settimeout(3)
+        assert self.rfile.read(3) == b"\5\1\0"
+        self.request.sendall(b"\5\0")
+        assert self.rfile.read(4) == b"\5\1\0\3"
+        assert self.rfile.read(self.rfile.read(1)[0]) == b"test.invalid"
+        assert self.rfile.read(2) == b"\1\xbb"
+        self.request.sendall(b"\5\0\0\1" + bytes(6))
+        self.request.sendall(self.server.marker + self.rfile.read(4))
+
+
+def many_routes(root, core):
+    config = {"inbounds": [], "outbounds": [{"tag": "deny", "protocol": "blackhole"}],
+              "routing": {"rules": []}}
+    with contextlib.ExitStack() as stack:
+        for index in range(24):
+            proxy = stack.enter_context(socketserver.ThreadingTCPServer((HOST, 0), SocksMarker))
+            proxy.marker = bytes([index])
+            threading.Thread(target=proxy.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+            stack.callback(proxy.shutdown)
+            config["outbounds"].append(dict(tag=f"bridge-{index}", protocol="socks",
+                                            settings={"servers": [{"address": HOST, "port": proxy.server_address[1]}]}))
+        ports = set()
+        while len(ports) < 24:
+            ports.add(available_port())
+        for index, port in enumerate(sorted(ports)):
+            config["inbounds"].append(dict(tag=f"in-{index}", protocol="http", listen=HOST, port=port, settings={}))
+            config["routing"]["rules"].append(dict(type="field", inboundTag=[f"in-{index}"],
+                                                    outboundTag=f"bridge-{index}"))
+        def visit(index):
+            port = config["inbounds"][index]["port"]
+            with socket.create_connection((HOST, port), timeout=5) as sock, sock.makefile("rb") as reader:
+                sock.sendall(b"CONNECT test.invalid:443 HTTP/1.1\r\n\r\nping")
+                assert reader.readline().startswith(b"HTTP/1.1 200")
+                assert reader.readline() == b"\r\n"
+                assert reader.read(5) == bytes([index]) + b"ping"
+        with running(core, config, root), concurrent.futures.ThreadPoolExecutor(24) as pool:
+            list(pool.map(visit, list(range(24)) * 3))
+    print("PASS 72 requests across 24 independently identified local SOCKS exits")
+
+
 def check(root, echo, core, xray):
     ports = set()
     while len(ports) < 5:
@@ -100,6 +145,48 @@ def check(root, echo, core, xray):
                 reader.read({1: 4, 4: 16}[header[3]] + 2)
                 s.sendall(payload)
                 assert reader.read(len(payload)) == payload
+    cert = root / "cert.pem"
+    key = root / "key.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                    "-keyout", key, "-out", cert, "-nodes", "-days", "1", "-subj", "/CN=localhost",
+                    "-addext", "subjectAltName=DNS:localhost"], check=True, timeout=10)
+    tls = {"network": "tcp", "security": "tls", "tlsSettings": {
+        "certificates": [{"certificateFile": str(cert), "keyFile": str(key)}]}}
+    config["inbounds"][0]["streamSettings"] = tls
+    config["inbounds"][1]["streamSettings"] = {**tls, "network": "ws", "wsSettings": {"path": "/test"}}
+    ctx = ssl.create_default_context(cafile=str(cert))
+    with running(core, config, root):
+        with socket.create_connection((HOST, vless), timeout=5) as raw:
+            with ctx.wrap_socket(raw, server_hostname="localhost") as sock, sock.makefile("rb") as stream:
+                sock.sendall(vhead + payload)
+                assert stream.read(2) == b"\0\0"
+                assert stream.read(len(payload)) == payload
+        for path in ["/wrong", "/test"]:
+            with socket.create_connection((HOST, trojan), timeout=5) as raw:
+                with ctx.wrap_socket(raw, server_hostname="localhost") as sock, sock.makefile("rb") as stream:
+                    sock.sendall((f"GET {path} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+                                  "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                                  "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").encode())
+                    status = stream.readline()
+                    if path == "/wrong":
+                        assert b"404" in status, status
+                        continue
+                    assert b"101" in status, status
+                    while stream.readline() not in (b"\r\n", b""):
+                        pass
+                    for data in (thead[:12], thead[12:] + b"ping"):
+                        mask = os.urandom(4)
+                        sock.sendall(bytes([0x82, 128 + len(data)]) + mask +
+                                     bytes(x ^ mask[i % 4] for i, x in enumerate(data)))
+                    received = b""
+                    while len(received) < 4:
+                        opcode, length = stream.read(2)
+                        assert opcode == 0x82 and 0 < length <= 4
+                        received += stream.read(length)
+                    assert received == b"ping"
+    print("PASS VLESS TLS, Trojan WebSocket TLS, wrong path and split WebSocket messages")
+    for inbound_config in config["inbounds"]:
+        inbound_config.pop("streamSettings", None)
     echo.contacted.clear()
     config["outbounds"].append({"tag": "missing", "protocol": "socks", "settings": {
         "servers": [{"address": HOST, "port": dead}]}})
@@ -113,6 +200,7 @@ def check(root, echo, core, xray):
         path = root / "unsupported.json"
         path.write_text(json.dumps(config))
         assert subprocess.run([core, "run", "-test", "-c", path], timeout=5).returncode != 0
+    many_routes(root, core)
     print("PASS native TCP, Xray VLESS client, credentials, SOCKS outage and unsupported transports")
 
 

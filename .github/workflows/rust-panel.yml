@@ -16,6 +16,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustfmt --edition 2021 --emit stdout src/bin/xui-core.rs
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-panel
       - run: cargo test --all-targets
       - run: cargo build --release
       - name: Smoke test against the Xray from the existing panel release
