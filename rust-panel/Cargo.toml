@@ -6,6 +6,7 @@ publish = false
 default-run = "xui-rust-panel"
 
 [dependencies]
+maud = "0.27"
 h2 = "0.4"
 httparse = "1"
 bytes = "1"

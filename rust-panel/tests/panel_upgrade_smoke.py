@@ -14,6 +14,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import urllib.parse
 
 BASE = "/preserved-panel/"
 USERNAME = "migration-owner"
@@ -277,7 +278,7 @@ def exercise_native(rust, candidate, frontend, template, root):
     work = root / "work"
     work.mkdir(mode=0o700)
     log = root / "managed.log"
-    command = [rust, "serve-native", candidate, frontend, PUBLIC_HOST, str(panel), str(sub),
+    command = [rust, "serve-native", candidate, "-", PUBLIC_HOST, str(panel), str(sub),
                core, root / "no-sidecars-needed", root / "state", work]
     with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Echo) as echo, process(command, log) as child:
         echo.contacted = threading.Event()
@@ -302,7 +303,25 @@ def exercise_native(rust, candidate, frontend, template, root):
         transfer(port, header(user), b"\0\0", b"hello")
         rejected(port, header(user))
         assert stats("limited")["up"] == stats("limited")["down"] == 5
+        with browser.open(base + "panel/", timeout=5) as response:
+            html = response.read().decode()
+            assert "مدیریت سرور" in html and CLIENT in html and "limited" in html
+            assert "<script" not in html
+        def submit(action, data):
+            data["csrf"] = request(browser, base + "csrf-token")
+            with browser.open(base + "native/" + action, urllib.parse.urlencode(data).encode(), timeout=12) as response:
+                return response.read().decode()
+        assert "ورود به پنل" in submit("manage", {"op": "logout"})
+        time.sleep(1.1)
+        assert "مدیریت سرور" in submit("login", {"username": USERNAME, "password": PASSWORD})
+        page = submit("manage", {"op": "inbound", "listen": "127.0.0.1", "protocol": "vless",
+                                 "tag": "rust-web", "port": free_port(), "stream": '{"network":"tcp"}'})
+        assert "rust-web" in page
+        page = submit("manage", {"op": "create", "email": "web-user", "inbound": inbound, "limit": 200})
+        assert "web-user" in page
+        assert "web-user" not in submit("manage", {"op": "delete", "email": "web-user", "confirm": "web-user"})
         echo.shutdown()
+        print("PASS server-rendered console login, logout, inbound creation and client lifecycle")
     print("PASS native SQLite supervisor: concurrent usage, API create, automatic reload and hard quota")
 
 

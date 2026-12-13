@@ -739,8 +739,10 @@ async fn main() -> io::Result<()> {
                 let listener = listener.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Err(e)=handle(client, listener).await {
-                        if std::env::var_os("XUI_DIAGNOSTIC").is_some(){eprintln!("Transport: {:?}",e.kind());}
+                    if let Err(e) = handle(client, listener).await {
+                        if std::env::var_os("XUI_DIAGNOSTIC").is_some() {
+                            eprintln!("Transport: {:?}", e.kind());
+                        }
                     }
                 });
             }

@@ -48,7 +48,7 @@ pub(crate) struct EditClient {
 fn invalid<T>(_: T) -> StatusCode { StatusCode::UNPROCESSABLE_ENTITY }
 fn internal<T>(_: T) -> StatusCode { StatusCode::INTERNAL_SERVER_ERROR }
 
-fn check_config(db: &Connection, binary: &Path) -> Result<()> {
+pub(crate) fn check_config(db: &Connection, binary: &Path) -> Result<()> {
     let candidate = crate::runtime_config::render_now(db).map_err(invalid)?;
     let dir = tempfile::tempdir().map_err(internal)?;
     crate::xray::check(binary, dir.path(), "live", candidate).map_err(invalid)

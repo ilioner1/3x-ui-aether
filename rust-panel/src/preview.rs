@@ -1,3 +1,4 @@
+mod native;
 use std::{
     collections::HashMap,
     fmt::Write,
@@ -30,6 +31,7 @@ type HttpResult<T> = Result<T, StatusCode>;
 
 #[derive(Clone)]
 struct Preview {
+    native_ui: bool,
     changes: Option<Arc<tokio::sync::Notify>>,
     database: PathBuf,
     dist: PathBuf,
@@ -86,10 +88,11 @@ fn build_router(
     changes: Option<Arc<tokio::sync::Notify>>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
     let database = database.canonicalize()?;
-    let dist = dist.canonicalize()?;
+    let native_ui = changes.is_some() && dist == Path::new("-");
+    let dist = if native_ui {PathBuf::new()} else {dist.canonicalize()?};
     let xray_binary = xray_binary.map(Path::canonicalize).transpose()?;
     for file in ["index.html", "login.html"] {
-        if !dist.join(file).is_file() {
+        if !native_ui && !dist.join(file).is_file() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "Missing existing UI build").into());
         }
     }
@@ -127,9 +130,15 @@ fn build_router(
         .route(&route("panel/api/xray/"), post(read_xray_settings))
         .route(&route("panel/api/xray/getDefaultJsonConfig"), get(read_default_xray_settings))
         .route(&route("panel/api/xray/getOutboundsTraffic"), get(read_outbound_traffic))
-        .route(&route("panel/{*path}"), get(panel))
-        .nest_service(&route("assets"), ServeDir::new(dist.join("assets")))
-        .nest_service(&route("icons"), ServeDir::new(dist.join("icons")));
+        .route(&route("panel/{*path}"), get(panel));
+    let app = if native_ui {
+        app.route(&route("native/login"), post(native::authenticate_form))
+            .route(&route("native/manage"), post(native::manage)
+                .layer(DefaultBodyLimit::max(2 * 1024 * 1024)))
+    } else {
+        app.nest_service(&route("assets"), ServeDir::new(dist.join("assets")))
+        .nest_service(&route("icons"), ServeDir::new(dist.join("icons")))
+    };
     let app = if path.is_empty() { app } else {
         let destination = base.clone();
         app.route(base.trim_end_matches('/'), get(move || async move { Redirect::temporary(&destination) }))
@@ -156,7 +165,7 @@ fn build_router(
     let restricted = writable_snapshot.then(|| restricted_api::router(database.clone()));
     let app: Router = app.layer(DefaultBodyLimit::max(16 * 1024))
         .with_state(Preview {
-            changes, database, dist, xray_binary, base: base.clone(), sessions: Arc::new(Mutex::new(HashMap::new())),
+            native_ui, changes, database, dist, xray_binary, base: base.clone(), sessions: Arc::new(Mutex::new(HashMap::new())),
             last_login: Arc::new(Mutex::new(None)),
         });
     Ok(match restricted {
@@ -181,6 +190,17 @@ async fn panel(State(state): State<Preview>, headers: HeaderMap) -> HttpResult<R
 
 async fn page(state: &Preview, headers: &HeaderMap, name: &str) -> HttpResult<Response> {
     let (session, csrf, is_new) = session_or_new(state, headers)?;
+    if state.native_ui {
+        let page = if name == "login.html" {
+            native::sign_in(&state.base, &csrf, false)
+        } else {
+            native::dashboard(state.clone(), &csrf).await?
+        };
+        let mut result = response(state, page, is_new.then_some(&session))?;
+        result.headers_mut().insert("content-security-policy", HeaderValue::from_static(
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"));
+        return Ok(result);
+    }
     let path = state.dist.join(name);
     let body = tokio::task::spawn_blocking(move || std::fs::read_to_string(path))
         .await.map_err(internal)?.map_err(internal)?;
