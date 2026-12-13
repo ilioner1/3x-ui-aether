@@ -115,9 +115,10 @@ with socket.socket() as listener:
                 CREATE TABLE clients (id INTEGER, sub_id TEXT);
                 CREATE TABLE inbounds (id INTEGER, tag TEXT);
                 CREATE TABLE client_inbounds (client_id INTEGER, inbound_id INTEGER);
-                CREATE TABLE delegated_admins (id INTEGER, quota_bytes INTEGER);
+                CREATE TABLE delegated_admins (id INTEGER, quota_bytes INTEGER, enabled INTEGER, group_id INTEGER, used_bytes INTEGER);
+                CREATE TABLE delegated_inbound_grants(group_id INTEGER, inbound_id INTEGER);
                 CREATE TABLE delegated_groups (id INTEGER);
-                CREATE TABLE delegated_clients (id INTEGER);
+                CREATE TABLE delegated_clients (id INTEGER, admin_id INTEGER);
                 INSERT INTO clients VALUES (4, 'old-subscription');
                 INSERT INTO inbounds VALUES (9, 'old-inbound');
                 INSERT INTO client_inbounds VALUES (4, 9);

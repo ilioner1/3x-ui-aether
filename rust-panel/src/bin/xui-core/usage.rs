@@ -162,8 +162,14 @@ fn account_bytes(db: &Transaction<'_>, request: &Charge, now: i64) -> rusqlite::
         return Ok(1);
     }
     if let Some(id) = ledger {
-        if db.execute("UPDATE delegated_clients SET used_bytes=used_bytes+?1 WHERE id=?2",(allowed,id))? != 1
-            || db.execute("UPDATE delegated_admins SET used_bytes=used_bytes+?1 WHERE id=?2",(allowed,admin))? != 1
+        if db.execute(
+            "UPDATE delegated_clients SET used_bytes=used_bytes+?1 WHERE id=?2",
+            (allowed, id),
+        )? != 1
+            || db.execute(
+                "UPDATE delegated_admins SET used_bytes=used_bytes+?1 WHERE id=?2",
+                (allowed, admin),
+            )? != 1
         {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }

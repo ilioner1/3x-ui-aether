@@ -21,7 +21,7 @@ install -d -m 700 runtime aether-state
 
 Use SQLite online backup or stage-sqlite against the original before moving the database. Copying an open DB alone can lose WAL changes. Staging refuses to overwrite existing data. Run only the final command for subsequent starts. The dash selects the compiled Persian interface. Open the original webBasePath on 127.0.0.1:18080, using the original master login. Use SSH local forwarding for remote administration. The subscription listener uses 127.0.0.1:18081 and the original subPath. Use a TLS reverse proxy before exposing subscriptions. Treat subscription URLs and runtime files as secrets.
 
-For Aether routes, provide your own trusted compatible Linux Aether executable at the indicated path. The native archive contains no Go Xray, Aether, npm modules or frontend bundle. Each configured Aether tag is mapped to a local SOCKS listener. Sidecar tests use local fakes and do not prove external connectivity.
+The native archive includes Aether, its optional Psiphon helper and notices from the checksum-verified previous release. It contains no Go Xray, npm modules or frontend bundle. Use the Aether form to add a new tag and assign an inbound without an existing rule. The operation writes both entries together. Each configured Aether tag is mapped to a local SOCKS listener. Sidecar tests use local fakes and do not prove external connectivity.
 
 ## Optional systemd service on an isolated host
 
@@ -32,7 +32,8 @@ set -eu
 umask 077
 useradd --system --home-dir /var/lib/xui-native --shell /usr/sbin/nologin xui-native
 install -d -m 755 /opt/xui-native
-install -m 755 xui-core xui-rust-panel /opt/xui-native/
+install -m 755 xui-core xui-rust-panel aether /opt/xui-native/
+cp -a pt aether-licenses LICENSE /opt/xui-native/
 install -d -m 700 -o xui-native -g xui-native /var/lib/xui-native /var/lib/xui-native/aether-state
 test ! -e /var/lib/xui-native/candidate.db
 ./xui-rust-panel stage-sqlite ./candidate.db /var/lib/xui-native/candidate.db

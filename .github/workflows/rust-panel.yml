@@ -15,7 +15,7 @@ jobs:
         working-directory: rust-panel
     steps:
       - uses: actions/checkout@v4
-      - run: rustfmt --edition 2021 --emit stdout src/bin/xui-core/usage.rs
+      - run: rustfmt --edition 2021 --check src/bin/xui-core.rs
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust-panel
@@ -48,10 +48,15 @@ jobs:
       - run: |
           mkdir -p package
           cp target/release/xui-rust-panel target/release/xui-core README.md package/
-          cp xui-native.service package/
+          cp xui-native.service ../LICENSE package/
+          cp -a "$RUNNER_TEMP/x-ui/bin/"{aether,aether-licenses,pt} package/
+          test -x package/aether
+          test -x package/pt/psiphon-tunnel-core
+          package/aether --help > "$RUNNER_TEMP/aether-help"
+          grep -q -- '--masque' "$RUNNER_TEMP/aether-help"
           sed "s|/opt/xui-native/|$PWD/package/|g" xui-native.service > package/check.service
           systemd-analyze verify "$PWD/package/check.service"
-          tar -czf xui-native-linux-x86_64.tar.gz -C package xui-rust-panel xui-core README.md xui-native.service
+          tar -czf xui-native-linux-x86_64.tar.gz -C package xui-rust-panel xui-core README.md xui-native.service LICENSE aether aether-licenses pt
           sha256sum xui-native-linux-x86_64.tar.gz > SHA256SUMS
           sha256sum --check SHA256SUMS
           cp -a ../internal/web/dist package/frontend-dist

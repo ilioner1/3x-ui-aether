@@ -199,6 +199,17 @@ pub(super) async fn dashboard(state: Preview, csrf: &str) -> HttpResult<Html<Str
                 h2 {"خروجی‌ها و مسیریابی"}
                 form method="post" action=(action) {
                     (token)
+                    label {"ورودی بدون مسیر اختصاصی" select name="inbound" required {
+                        @for item in &inbounds { @if item.enabled {
+                            option value=(item.id) {(item.tag)}
+                        }}
+                    }}
+                    label {"نام خروجی جدید" input name="tag" required maxlength="96" dir="ltr";}
+                    label {"لینک Aether" input type="password" autocomplete="off" name="uri" required placeholder="aether://" dir="ltr";}
+                    button name="op" value="aether" {"ذخیره خروجی و مسیر"}
+                }
+                form method="post" action=(action) {
+                    (token)
                     label {"قالب هسته" textarea dir="ltr" name="template" rows="18" spellcheck="false" {(template)}}
                     label {"آدرس بررسی خروجی" input dir="ltr" name="url" value=(url);}
                     button name="op" value="routing" {"اعتبارسنجی و ذخیره"}
@@ -224,6 +235,7 @@ pub(super) struct Action {
     listen: String,
     port: u16,
     stream: String,
+    uri: String,
 }
 fn add_inbound(db: &mut Connection, core: &Path, input: Action, owner: i64) -> HttpResult<()> {
     let invalid = StatusCode::UNPROCESSABLE_ENTITY;
@@ -290,6 +302,7 @@ pub(super) async fn manage(
     let result=snapshot_db(state.clone(),true,move|db|{
         let invalid=StatusCode::UNPROCESSABLE_ENTITY;
         match input.op.as_str(){
+            "aether"=>add_aether(db,&core,input),
             "routing"=>save_xray_settings(db,&core,XraySettingsForm{xray_setting:input.template,outbound_test_url:input.url}),
             "inbound"=>add_inbound(db,&core,input,owner),
             "create"=>{
@@ -325,4 +338,31 @@ pub(super) async fn manage(
         );
     }
     Ok(Redirect::to(&panel).into_response())
+}
+
+fn add_aether(db:&mut Connection,core:&Path,input:Action)->HttpResult<()> {
+    let bad=StatusCode::UNPROCESSABLE_ENTITY;
+    let tag=input.tag.trim();
+    let uri=input.uri.trim();
+    if tag.is_empty()||tag.len()>96||!tag.bytes().all(|c|c.is_ascii_alphanumeric()||b"-_.".contains(&c))
+        ||!uri.starts_with("aether://")||uri.len()>4096{return Err(bad);}
+    let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
+    let source=inventory(&tx)?.into_iter().find(|i|i.enabled && i.id==input.inbound).ok_or(bad)?.tag;
+    let raw=setting(&tx,"xrayTemplateConfig").map_err(internal)?
+        .unwrap_or_else(||include_str!("../../../internal/web/service/config.json").to_owned());
+    let mut config=crate::xray_settings::parse_template(&raw).map_err(|_|bad)?;
+    let exits=config["outbounds"].as_array_mut().ok_or(bad)?;
+    if exits.is_empty() || exits.iter().any(|o|o["tag"]==tag){return Err(StatusCode::CONFLICT);}
+    exits.push(json!({"protocol":"aether","tag":tag,"settings":{"uri":uri}}));
+    let rules=config["routing"]["rules"].as_array_mut().ok_or(bad)?;
+    if rules.iter().any(|r|r["inboundTag"].as_array().is_some_and(|a|a.iter().any(|v|v==source.as_str()))){
+        return Err(StatusCode::CONFLICT);
+    }
+    rules.push(json!({"type":"field","inboundTag":[source],"outboundTag":tag}));
+    let raw=config.to_string();
+    if tx.execute("UPDATE settings SET value=?1 WHERE id=(SELECT id FROM settings WHERE key='xrayTemplateConfig' ORDER BY id LIMIT 1)",[&raw]).map_err(internal)?==0{
+        tx.execute("INSERT INTO settings(key,value) VALUES('xrayTemplateConfig',?1)",[&raw]).map_err(internal)?;
+    }
+    crate::client_write::check_config(&tx,core)?;
+    tx.commit().map_err(internal)
 }
