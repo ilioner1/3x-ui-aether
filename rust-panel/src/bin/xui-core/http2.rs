@@ -107,10 +107,7 @@ async fn serve(
         content.starts_with("application/grpc")
             && (path == format!("/{service}/Tun") || path == format!("/{service}/TunMulti"))
     } else {
-        transport
-            .xhttp
-            .as_deref()
-            .is_some_and(|expected| path.trim_end_matches('/') == expected.trim_end_matches('/'))
+        false
     };
     let mut response = axum::http::Response::builder();
     if !valid || request.method() != axum::http::Method::POST {

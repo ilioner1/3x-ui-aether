@@ -1,6 +1,8 @@
 //! Native TCP data plane for the panel supervisor.
 #[path = "xui-core/http2.rs"]
 mod http2;
+#[path="xui-core/xhttp.rs"]
+mod xhttp;
 #[path = "xui-core/policy.rs"]
 mod policy;
 #[path = "xui-core/usage.rs"]
@@ -415,7 +417,8 @@ struct Transport {
     host: Option<String>,
     upgrade: Option<String>,
     grpc: Option<String>,
-    xhttp: Option<String>,
+    xhttp: Option<xhttp::Config>,
+    quic: Option<quinn::ServerConfig>,
 }
 fn transport(stream: &Value) -> io::Result<Transport> {
     fields(
@@ -442,11 +445,8 @@ fn transport(stream: &Value) -> io::Result<Transport> {
         }
         Some("xhttp") => {
             let x = &stream["xhttpSettings"];
-            fields(x, &["path", "mode"])?;
-            require(x["mode"] == "stream-one")?;
-            let path = string(&x["path"])?;
-            require(path.starts_with('/'))?;
-            transport.xhttp = Some(path.to_owned());
+            transport.xhttp=Some(xhttp::Config::new(x)?);
+            transport.host=x["host"].as_str().filter(|s|!s.is_empty()).map(str::to_owned);
         }
         Some("httpupgrade") => {
             let up = &stream["httpupgradeSettings"];
@@ -499,7 +499,23 @@ fn transport(stream: &Value) -> io::Result<Transport> {
                 cfg.alpn_protocols.push(name.as_bytes().to_vec());
             }
         }
-        if transport.grpc.is_some() || transport.xhttp.is_some() {
+        if transport.xhttp.is_some() {
+            if cfg.alpn_protocols.iter().any(|p|p==b"h3"){
+                let mut udp_tls=cfg.clone();
+                udp_tls.alpn_protocols=vec![b"h3".to_vec()];
+                let crypto=quinn::crypto::rustls::QuicServerConfig::try_from(udp_tls).map_err(|_|invalid())?;
+                let mut quic=quinn::ServerConfig::with_crypto(Arc::new(crypto));
+                let mut limits=quinn::TransportConfig::default();
+                limits.max_concurrent_bidi_streams(64u32.into()).max_concurrent_uni_streams(8u32.into());
+                quic.transport_config(Arc::new(limits));
+                transport.quic=Some(quic);
+                cfg.alpn_protocols.retain(|p|p!=b"h3");
+                require(!cfg.alpn_protocols.is_empty())?;
+            }
+            if cfg.alpn_protocols.is_empty(){cfg.alpn_protocols=vec![b"h2".to_vec(),b"http/1.1".to_vec()];}
+            require(cfg.alpn_protocols.iter().all(|p|p==b"h2"||p==b"http/1.1"))?;
+        }
+        if transport.grpc.is_some() {
             require(
                 cfg.alpn_protocols.is_empty() || cfg.alpn_protocols.iter().any(|p| p == b"h2"),
             )?;
@@ -559,7 +575,8 @@ async fn handle(client: TcpStream, listener: Arc<Listener>) -> io::Result<()> {
     } else {
         Box::new(client)
     };
-    if listener.transport.grpc.is_some() || listener.transport.xhttp.is_some() {
+    if listener.transport.xhttp.is_some(){return xhttp::tcp(client,listener).await;}
+    if listener.transport.grpc.is_some() {
         return http2::run(client, listener, deadline).await;
     }
     if let Some(path) = listener.transport.upgrade.as_deref() {
@@ -757,6 +774,11 @@ async fn main() -> io::Result<()> {
         ));
     }
     for (socket, listener) in bound {
+        if listener.transport.xhttp.is_some(){tasks.spawn(xhttp::expire(listener.clone()));}
+        if let Some(cfg)=&listener.transport.quic{
+            let endpoint=quinn::Endpoint::server(cfg.clone(),listener.bind)?;
+            tasks.spawn(xhttp::quic(endpoint,listener.clone(),slots.clone()));
+        }
         let slots = slots.clone();
         tasks.spawn(async move {
             loop {

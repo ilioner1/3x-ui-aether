@@ -239,6 +239,8 @@ def check(root, echo, core, xray):
         ("httpupgrade", {"path": "/test"}),
         ("grpc", {"serviceName": "check"}),
         ("grpc", {"serviceName": "check", "multiMode": True}),
+        ("xhttp", {"mode": "packet-up", "path": "/stream"}),
+        ("xhttp", {"mode": "stream-up", "path": "/stream"}),
         ("xhttp", {"mode": "stream-one", "path": "/stream"}),
     ]:
         print("checking Xray client", name, opts, flush=True)
@@ -254,6 +256,18 @@ def check(root, echo, core, xray):
         with running(core, config, root):
             through_xray()
         print("PASS Xray -> Rust", name, opts)
+    for mode, proto in [("packet-up","plain"),("stream-one","h3"),("packet-up","h3"),("stream-up","h3")]:
+        opts={"network":"xhttp","xhttpSettings":{"path":"/stream","mode":mode}}
+        stream,send=dict(opts),dict(opts)
+        if proto=="h3":
+            stream.update(security="tls",tlsSettings={**tls["tlsSettings"],"alpn":["h3","h2"]})
+            send.update(security="tls",tlsSettings={"serverName":"localhost","alpn":["h3"],
+                "certificates":[{"certificateFile":str(cert),"usage":"verify"}]})
+        config["inbounds"][0]["streamSettings"]=stream
+        client["outbounds"][0]["streamSettings"]=send
+        with running(core, config, root):
+            through_xray()
+        print("PASS Xray -> Rust XHTTP",mode,proto)
     config["inbounds"][0].pop("streamSettings")
     original = config["inbounds"][0]
     import base64
