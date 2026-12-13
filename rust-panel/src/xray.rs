@@ -49,6 +49,7 @@ impl Runtime {
         namespace: &str,
         mut config: Value,
         bridge_timeout: Duration,
+        accounting: Option<&Path>,
     ) -> io::Result<Self> {
         let binary = binary.canonicalize()?;
         let work_directory = work_directory.canonicalize()?;
@@ -77,10 +78,12 @@ impl Runtime {
 
         let config_path = work_directory.join("config.json");
         write_atomic(&config_path, &config)?;
-        let child = command(&binary, &work_directory)
-            .arg("-c")
-            .arg(config_path)
-            .spawn()?;
+        let mut process = command(&binary, &work_directory);
+        process.arg("-c").arg(config_path);
+        if let Some(database) = accounting {
+            process.arg("--managed-db").arg(database);
+        }
+        let child = process.spawn()?;
         let mut process = XrayProcess(child);
         if wait_for_exit(&mut process.0, Duration::from_millis(250))?.is_some() {
             return Err(io::Error::other("Xray exited at startup"));
@@ -322,7 +325,7 @@ while :; do sleep 0.1; done
                      "settings":{"uri":"aether://162.159.199.111:1701?protocol=masque&psiphon=chain"}}
                 ]
             }),
-            Duration::from_secs(1),
+            Duration::from_secs(1), None,
         ).unwrap();
         assert!(runtime.is_running().unwrap());
         runtime.check_health().unwrap();

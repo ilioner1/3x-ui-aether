@@ -23,13 +23,19 @@ fn main() -> ExitCode {
         }
         #[cfg(unix)]
         [command, database, dist, host, panel_port, subscription_port, xray, aether, state, work]
-            if command == "serve-integrated" => (|| {
+            if command == "serve-integrated" || command == "serve-native" => (|| {
                 let database = Path::new(database);
-                let panel = preview::router(database, Path::new(dist))?;
+                let native = command == "serve-native";
+                let changes = std::sync::Arc::new(tokio::sync::Notify::new());
+                let panel = if native {
+                    preview::managed(database, Path::new(dist), Path::new(xray), changes.clone())?
+                } else {
+                    preview::router(database, Path::new(dist))?
+                };
                 let subscriptions = subscriptions::preview(database, &host.to_string_lossy())?;
                 let parse_port = |value: &std::ffi::OsStr| value.to_string_lossy().parse::<std::num::NonZeroU16>();
                 let http = HttpServices {
-                    panel,
+                    native, changes, panel,
                     subscriptions,
                     panel_port: parse_port(panel_port)?.get(),
                     subscription_port: parse_port(subscription_port)?.get(),
@@ -85,6 +91,7 @@ fn main() -> ExitCode {
             #[cfg(unix)]
             eprintln!("       xui-rust-panel run-xray-from-sqlite <xray> <aether> <aether-state> <private-runtime-dir> <database>");
             #[cfg(unix)]
+            eprintln!("       xui-rust-panel serve-native <staged-db> <built-ui> <share-host> <panel-port> <subscription-port> <xui-core> <aether> <aether-state> <runtime-dir>");
             eprintln!("       xui-rust-panel serve-integrated <database-copy> <built-ui> <share-host> <panel-port> <subscription-port> <xray> <aether> <aether-state> <runtime-dir>");
             #[cfg(target_os = "linux")]
             eprintln!("       xui-rust-panel stage-upgrade <database> <xray> <exported-config> <new-directory>");
@@ -192,6 +199,8 @@ fn run_xray(
 
 #[cfg(unix)]
 struct HttpServices {
+    native: bool,
+    changes: std::sync::Arc<tokio::sync::Notify>,
     panel: axum::Router,
     subscriptions: axum::Router,
     panel_port: u16,
@@ -241,9 +250,11 @@ fn supervise_xray(
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut hangup = signal(SignalKind::hangup())?;
         let xray_binary_for_reload = xray_binary.clone();
+        let changes = http.as_ref().map(|h| h.changes.clone()).unwrap_or_default();
+        let accounting = if http.as_ref().is_some_and(|h| h.native) { database.clone() } else { None };
         let start = move |config| xray::Runtime::start(
             &xray_binary, &aether_binary, &aether_state, &runtime_dir,
-            "live", config, Duration::from_secs(30),
+            "live", config, Duration::from_secs(30), accounting.as_deref(),
         );
         let initial = config.clone();
         let launch = start.clone();
@@ -274,7 +285,12 @@ fn supervise_xray(
                 _ = interrupt.recv() => return Ok(()),
                 result = &mut http => return Ok(result?),
                 _ = interval.tick() => runtime.check_health()?,
-                _ = hangup.recv() => {
+                _ = async {
+                    tokio::select! {
+                        _ = hangup.recv() => (),
+                        _ = changes.notified() => (),
+                    }
+                } => {
                     let Some(database) = database.clone() else { continue; };
                     let candidate = tokio::task::spawn_blocking(move || {
                         runtime_config::from_sqlite(&database).map_err(|_| ())

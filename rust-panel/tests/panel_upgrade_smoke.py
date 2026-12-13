@@ -250,6 +250,62 @@ def check_restricted_owner(rust, candidate, frontend, xray, log):
                 raise AssertionError(f"Restricted owner accessed {method} {endpoint}")
 
 
+def exercise_native(rust, candidate, frontend, template, root):
+    import concurrent.futures
+    import socketserver
+    import threading
+    import uuid
+    from core_smoke import Echo, transfer, rejected
+    from runtime_smoke import wait_log
+
+    core = rust.with_name("xui-core")
+    run(core, "run", "-test", "-c", template)
+    config = json.loads(template.read_text())
+    ports = set()
+    while len(ports) < 3:
+        ports.add(free_port())
+    panel, sub, port = ports
+    config["outbounds"].append({"tag": "local-test", "protocol": "freedom"})
+    config["routing"]["rules"].insert(1, {"type": "field", "inboundTag": ["migration-1"],
+                                          "outboundTag": "local-test"})
+    with sqlite3.connect(candidate) as db:
+        db.execute("UPDATE settings SET value=? WHERE key='xrayTemplateConfig'", (json.dumps(config),))
+        db.execute("UPDATE inbounds SET enable=0 WHERE tag!='migration-1'")
+        db.execute("""UPDATE inbounds SET listen='127.0.0.1',port=?,stream_settings=? WHERE tag='migration-1'""",
+                   (port, json.dumps({"network": "tcp", "security": "none"})))
+        inbound = db.execute("SELECT id FROM inbounds WHERE tag='migration-1'").fetchone()[0]
+    work = root / "work"
+    work.mkdir(mode=0o700)
+    log = root / "managed.log"
+    command = [rust, "serve-native", candidate, frontend, PUBLIC_HOST, str(panel), str(sub),
+               core, root / "no-sidecars-needed", root / "state", work]
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Echo) as echo, process(command, log) as child:
+        echo.contacted = threading.Event()
+        threading.Thread(target=echo.serve_forever, daemon=True).start()
+        browser, base = sign_in(f"http://127.0.0.1:{panel}", child)
+        def header(user):
+            return (b"\0" + uuid.UUID(user).bytes + b"\0\1" + echo.server_address[1].to_bytes(2, "big")
+                    + b"\1\x7f\0\0\1")
+        def stats(email):
+            return request(browser, base + "panel/api/clients/traffic/" + email)
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            calls = [pool.submit(transfer, port, header(UUID), b"\0\0", b"abcd") for _ in range(8)]
+            for call in calls:
+                call.result()
+        counters = stats(CLIENT)
+        assert (counters["up"], counters["down"]) == (53, 65), counters
+        user = str(uuid.uuid4())
+        request(browser, base + "panel/api/clients/add", {
+            "client": {"email": "limited", "id": user, "totalGB": 10}, "inboundIds": [inbound]},
+            request(browser, base + "csrf-token"))
+        wait_log(child, log, "Reload applied from SQLite")
+        transfer(port, header(user), b"\0\0", b"hello")
+        rejected(port, header(user))
+        assert stats("limited")["up"] == stats("limited")["down"] == 5
+        echo.shutdown()
+    print("PASS native SQLite supervisor: concurrent usage, API create, automatic reload and hard quota")
+
+
 def test_upgrade(rust, legacy, frontend, template):
     with tempfile.TemporaryDirectory(prefix="xui-upgrade-") as directory:
         root = Path(directory)
@@ -304,6 +360,7 @@ def test_upgrade(rust, legacy, frontend, template):
         with process([rust, "serve-subscriptions-preview", candidate, PUBLIC_HOST], log) as child:
             rust_body = subscription_at(rust_origin(child, log))
         assert rust_body == legacy_body, f"Subscription differs: {rust_body!r} != {legacy_body!r}"
+        exercise_native(rust, candidate, frontend, template, root)
         print("Released Go panel authenticated before and after staging. Rust retained the client, outbound and rule.")
 
 

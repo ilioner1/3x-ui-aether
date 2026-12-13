@@ -30,6 +30,7 @@ type HttpResult<T> = Result<T, StatusCode>;
 
 #[derive(Clone)]
 struct Preview {
+    changes: Option<Arc<tokio::sync::Notify>>,
     database: PathBuf,
     dist: PathBuf,
     xray_binary: Option<PathBuf>,
@@ -45,7 +46,7 @@ struct Session {
 }
 
 pub fn router(database: &Path, dist: &Path) -> Result<Router, Box<dyn std::error::Error>> {
-    build_router(database, dist, false, None)
+    build_router(database, dist, false, None, None)
 }
 
 /// Run mutable account operations exclusively on a snapshot owned by this process.
@@ -65,7 +66,7 @@ impl MigrationPreview {
         let snapshot = tempfile::tempdir()?;
         let path = snapshot.path().join("x-ui.db");
         crate::migration::stage_preview_sqlite(source, &path)?;
-        let app = build_router(&path, dist, true, xray_binary)?;
+        let app = build_router(&path, dist, true, xray_binary, None)?;
         Ok(Self { app, snapshot })
     }
 
@@ -74,8 +75,15 @@ impl MigrationPreview {
     }
 }
 
+pub fn managed(
+    database: &Path, dist: &Path, core: &Path, changes: Arc<tokio::sync::Notify>,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    build_router(database, dist, true, Some(core), Some(changes))
+}
+
 fn build_router(
     database: &Path, dist: &Path, writable_snapshot: bool, xray_binary: Option<&Path>,
+    changes: Option<Arc<tokio::sync::Notify>>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
     let database = database.canonicalize()?;
     let dist = dist.canonicalize()?;
@@ -148,7 +156,7 @@ fn build_router(
     let restricted = writable_snapshot.then(|| restricted_api::router(database.clone()));
     let app: Router = app.layer(DefaultBodyLimit::max(16 * 1024))
         .with_state(Preview {
-            database, dist, xray_binary, base: base.clone(), sessions: Arc::new(Mutex::new(HashMap::new())),
+            changes, database, dist, xray_binary, base: base.clone(), sessions: Arc::new(Mutex::new(HashMap::new())),
             last_login: Arc::new(Mutex::new(None)),
         });
     Ok(match restricted {
@@ -623,7 +631,11 @@ async fn snapshot_db<T: Send + 'static>(
         let flags = if write { OpenFlags::SQLITE_OPEN_READ_WRITE } else { OpenFlags::SQLITE_OPEN_READ_ONLY };
         let mut db = Connection::open_with_flags(state.database, flags).map_err(internal)?;
         db.busy_timeout(Duration::from_secs(2)).map_err(internal)?;
-        operation(&mut db)
+        let result = operation(&mut db)?;
+        if write {
+            if let Some(changes) = state.changes { changes.notify_one(); }
+        }
+        Ok(result)
     }).await.map_err(internal)?
 }
 

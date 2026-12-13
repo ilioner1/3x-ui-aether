@@ -1,4 +1,9 @@
 //! Native TCP data plane for the panel supervisor.
+#[path = "xui-core/usage.rs"]
+mod usage;
+#[path = "xui-core/policy.rs"]
+mod policy;
+use usage::{Account,Meter};
 use serde_json::Value;
 use sha2::{Digest, Sha224};
 use std::{
@@ -56,37 +61,48 @@ fn addr(host: &Value, port: &Value) -> io::Result<SocketAddr> {
 enum Exit {
     Deny,
     Direct,
+    Public,
     Socks(SocketAddr),
 }
+struct Credential { key:Vec<u8>, account:Arc<Account> }
 enum Auth {
     Socks,
     Http,
     Mixed,
-    Vless(Vec<Vec<u8>>),
-    Trojan(Vec<Vec<u8>>),
+    Vless(Vec<Credential>),
+    Trojan(Vec<Credential>),
 }
 struct Listener {
+    meter:Option<Meter>,
+    deny_private:bool,
+    deny_torrent:bool,
     transport: Transport,
     bind: SocketAddr,
     auth: Auth,
     exit: Exit,
 }
 
-fn credentials(settings: &Value, vless: bool) -> io::Result<Vec<Vec<u8>>> {
+fn credentials(settings: &Value, vless: bool, tag:&str) -> io::Result<Vec<Credential>> {
     fields(settings, &["clients", "decryption"])?;
     require(settings["decryption"].is_null() || settings["decryption"] == "none")?;
     let mut keys = Vec::new();
     for c in list(&settings["clients"])? {
-        if vless {
+        let key=if vless {
             fields(c, &["id", "email", "flow", "level"])?;
             require(c["flow"].is_null() || c["flow"] == "")?;
             let id = uuid::Uuid::parse_str(string(&c["id"])?).map_err(|_| invalid())?;
-            keys.push(id.as_bytes().to_vec());
+            id.as_bytes().to_vec()
         } else {
             fields(c, &["password", "email", "level"])?;
             let hash = Sha224::digest(string(&c["password"])?.as_bytes());
-            keys.push(data_encoding::HEXLOWER.encode(&hash).into_bytes());
-        }
+            data_encoding::HEXLOWER.encode(&hash).into_bytes()
+        };
+        require(!keys.iter().any(|other:&Credential|other.key==key))?;
+        let raw=string(&c[if vless {"id"} else {"password"}])?;
+        keys.push(Credential{key,account:Arc::new(Account{
+            email:c["email"].as_str().unwrap_or_default().to_owned(),
+            inbound:tag.to_owned(), vless, credential:sha2::Sha256::digest(raw.as_bytes()).into(),
+        })});
     }
     Ok(keys)
 }
@@ -100,6 +116,7 @@ fn configure(config: &Value) -> io::Result<Vec<Listener>> {
         let exit = match string(&o["protocol"])? {
             "blackhole" => Exit::Deny,
             "freedom" if settings.is_null() || settings == &serde_json::json!({}) => Exit::Direct,
+            "freedom" if policy::final_rules(settings)=>Exit::Public,
             "socks" => {
                 fields(settings, &["servers"])?;
                 let [server] = list(&settings["servers"])?.as_slice() else {
@@ -115,17 +132,30 @@ fn configure(config: &Value) -> io::Result<Vec<Listener>> {
     }
     let default = default.ok_or_else(invalid)?;
     let mut rules = HashMap::new();
+    let mut flags=(false,false);
     if let Some(routing) = config.get("routing") {
         fields(routing, &["rules", "domainStrategy"])?;
         require(routing["domainStrategy"].is_null() || routing["domainStrategy"] == "AsIs")?;
         for rule in list(&routing["rules"])? {
+            if matches!(exits.get(string(&rule["outboundTag"])?),Some(Exit::Deny)) {
+                if rule["ip"]==serde_json::json!(["geoip:private"]) && rule["type"]=="field" {
+                    fields(rule,&["type","ip","outboundTag"])?;
+                    flags.0=true;
+                    continue;
+                }
+                if rule["protocol"]==serde_json::json!(["bittorrent"]) && rule["type"]=="field" {
+                    fields(rule,&["type","protocol","outboundTag"])?;
+                    flags.1=true;
+                    continue;
+                }
+            }
             fields(rule, &["type", "inboundTag", "outboundTag"])?;
             require(rule["type"] == "field")?;
             let exit = *exits
                 .get(string(&rule["outboundTag"])?)
                 .ok_or_else(invalid)?;
             for tag in list(&rule["inboundTag"])? {
-                rules.entry(string(tag)?).or_insert(exit);
+                rules.entry(string(tag)?).or_insert((exit,flags));
             }
         }
     }
@@ -141,18 +171,23 @@ fn configure(config: &Value) -> io::Result<Vec<Listener>> {
                 "protocol",
                 "settings",
                 "streamSettings",
+                "sniffing",
             ],
         )?;
+        if let Some(sniff)=i.get("sniffing"){
+            require(*sniff==serde_json::json!({}) || sniff["enabled"]==false)?;
+        }
         let bind = addr(&i["listen"], &i["port"])?;
         let transport = i
             .get("streamSettings")
             .map(transport)
             .transpose()?
             .unwrap_or_default();
+        let tag=string(&i["tag"])?;
         let settings = &i["settings"];
         let auth = match string(&i["protocol"])? {
-            "vless" => Auth::Vless(credentials(settings, true)?),
-            "trojan" => Auth::Trojan(credentials(settings, false)?),
+            "vless" => Auth::Vless(credentials(settings,true,tag)?),
+            "trojan" => Auth::Trojan(credentials(settings,false,tag)?),
             p @ ("socks" | "mixed" | "http") => {
                 require(bind.ip().is_loopback())?;
                 fields(settings, &["auth", "udp"])?;
@@ -166,16 +201,16 @@ fn configure(config: &Value) -> io::Result<Vec<Listener>> {
             }
             _ => return Err(invalid()),
         };
-        let tag = string(&i["tag"])?;
+        let (exit,(deny_private,deny_torrent))=rules.get(tag).copied().unwrap_or((default,flags));
         require(tags.insert(tag))?;
         result.push(Listener {
             transport,
             bind,
             auth,
-            exit: rules.get(tag).copied().unwrap_or(default),
+            exit,deny_private,deny_torrent,meter:None,
         });
     }
-    require(!result.is_empty())?;
+
     Ok(result)
 }
 
@@ -231,30 +266,32 @@ async fn http(s: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> io::Result<Targe
 }
 async fn authenticate(
     s: &mut (impl AsyncRead + AsyncWrite + Unpin),
-    keys: &[Vec<u8>],
+    keys: &[Credential],
+    account:&mut Option<Arc<Account>>,
     len: usize,
 ) -> io::Result<()> {
     let mut input = vec![0; len];
     s.read_exact(&mut input).await?;
     let mut found = 0;
     for key in keys {
-        found |= input.ct_eq(key).unwrap_u8();
+        if input.ct_eq(&key.key).unwrap_u8()==1 { *account=Some(key.account.clone());found=1; }
     }
     require(found == 1)
 }
 async fn request(
     s: &mut (impl AsyncRead + AsyncWrite + Unpin),
     auth: &Auth,
+    account:&mut Option<Arc<Account>>,
 ) -> io::Result<(Target, &'static [u8])> {
     match auth {
         Auth::Vless(keys) => {
             require(s.read_u8().await? == 0)?;
-            authenticate(s, keys, 16).await?;
+            authenticate(s, keys, account, 16).await?;
             require(s.read_u16().await? == 1)?;
             Ok((target(s, true).await?, &[0, 0]))
         }
         Auth::Trojan(keys) => {
-            authenticate(s, keys, 56).await?;
+            authenticate(s, keys, account, 56).await?;
             require(s.read_u16().await? == 0x0d0a && s.read_u8().await? == 1)?;
             let dest = target(s, false).await?;
             require(s.read_u16().await? == 0x0d0a)?;
@@ -286,6 +323,7 @@ async fn dial(dest: Target, exit: Exit) -> io::Result<TcpStream> {
     require(dest.port != 0)?;
     let proxy = match exit {
         Exit::Deny => return Err(io::ErrorKind::PermissionDenied.into()),
+        Exit::Public=>return policy::direct(&dest).await,
         Exit::Direct => return TcpStream::connect((dest.host.as_str(), dest.port)).await,
         Exit::Socks(addr) => addr,
     };
@@ -453,41 +491,88 @@ async fn handle(client: TcpStream, listener: &Listener) -> io::Result<()> {
     }
 }
 
-async fn relay(
-    mut client: Channel,
-    listener: &Listener,
-    deadline: tokio::time::Instant,
-) -> io::Result<()> {
-    let mut remote = tokio::time::timeout_at(deadline, async {
-        let (dest, response) = request(&mut client, &listener.auth).await?;
-        let remote = dial(dest, listener.exit).await?;
+async fn pump(mut source:impl AsyncRead+Unpin, mut sink:impl AsyncWrite+Unpin,
+             account:Option<(&Meter,&Arc<Account>)>, upload:bool, mut filter:bool)->io::Result<()> {
+    let mut buf=vec![0u8;32768];
+    let mut prefix=0;
+    let marker=b"\x13BitTorrent protocol";
+    loop {
+        let count=source.read(&mut buf[prefix..]).await?;
+        if count==0 && prefix==0 {return sink.shutdown().await}
+        let n=prefix+count;
+        if filter && prefix<marker.len() && marker.starts_with(&buf[..n.min(marker.len())]) {
+            require(n<marker.len())?;
+            if count>0 {prefix=n;continue}
+        }
+        let admitted=if let Some((meter,person))=account {
+            meter.admit(person,upload,n).await?
+        } else {n};
+        sink.write_all(&buf[..admitted]).await?;
+        require(admitted==n)?;
+        prefix=0;
+        filter=false;
+    }
+}
+async fn relay(mut client:Channel,listener:&Listener,deadline:tokio::time::Instant)->io::Result<()> {
+    let mut user=None;
+    let mut remote=tokio::time::timeout_at(deadline,async {
+        let (dest,response)=request(&mut client,&listener.auth,&mut user).await?;
+        if let Some((meter,person))=listener.meter.as_ref().zip(user.as_ref()) {
+            meter.admit(person,true,0).await?;
+        }
+        let mut exit=listener.exit;
+        if listener.deny_private {
+            if let Ok(ip)=dest.host.parse::<IpAddr>() {require(policy::public(ip))?;}
+            if matches!(exit,Exit::Direct){exit=Exit::Public;}
+        }
+        let remote=dial(dest,exit).await?;
         client.write_all(response).await?;
-        Ok::<_, io::Error>(remote)
-    })
-    .await??;
-    copy_bidirectional(&mut client, &mut remote).await?;
+        Ok::<_,io::Error>(remote)
+    }).await??;
+    let account=listener.meter.as_ref().zip(user.as_ref());
+    if account.is_none() && !listener.deny_torrent {
+        copy_bidirectional(&mut client,&mut remote).await?;
+    } else {
+        let (cr,cw)=tokio::io::split(client);
+        let (rr,rw)=remote.split();
+        tokio::try_join!(pump(cr,rw,account,true,listener.deny_torrent),pump(rr,cw,account,false,false))?;
+    }
     Ok(())
 }
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    let meter=if args.len()==4 && args[2]=="--managed-db" && args[0]=="-c" {
+        let path=args.pop().ok_or_else(invalid)?;
+        args.pop();
+        Some(Meter::open(std::path::Path::new(&path))?)
+    }else{None};
     let (test, path) = match args.as_slice() {
         [flag, path] if flag == "-c" => (false, path),
         [run, flag, path] if run == "run" && flag == "-c" => (false, path),
         [run, test, flag, path] if run == "run" && test == "-test" && flag == "-c" => (true, path),
         _ => return Err(invalid()),
     };
-    let cfg: Value = serde_json::from_reader(std::fs::File::open(path)?).map_err(|_| invalid())?;
+    let mut cfg: Value = serde_json::from_reader(std::fs::File::open(path)?).map_err(|_| invalid())?;
+    let metrics=policy::native_template(&mut cfg)?;
     let listeners = configure(&cfg)?;
+    require(metrics.is_some() || !listeners.is_empty())?;
     if test {
         return Ok(());
     }
     let mut bound = Vec::new();
-    for item in listeners {
+    for mut item in listeners {
+        if meter.is_some() {
+            if let Auth::Vless(keys)|Auth::Trojan(keys)=&item.auth {
+                require(keys.iter().all(|k|!k.account.email.is_empty()))?;
+            }
+        }
+        item.meter=meter.clone();
         bound.push((TcpListener::bind(item.bind).await?, Arc::new(item)));
     }
     let slots = Arc::new(Semaphore::new(2048));
     let mut tasks = tokio::task::JoinSet::new();
+    if let Some(bind)=metrics {tasks.spawn(policy::metrics(TcpListener::bind(bind).await?,slots.clone()));}
     for (socket, listener) in bound {
         let slots = slots.clone();
         tasks.spawn(async move {
