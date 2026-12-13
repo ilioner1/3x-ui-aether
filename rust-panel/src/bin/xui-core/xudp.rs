@@ -99,7 +99,8 @@ pub async fn run(client:Channel,l:&Listener,user:Option<Arc<Account>>)->io::Resu
         let key=(sid,address.clone());
         flows.retain(|_,f|!f.task.is_finished());
         if !flows.contains_key(&key){
-            require(flows.len()<MAX_FLOWS)?;
+            while workers.try_join_next().is_some(){}
+            require(flows.len()<MAX_FLOWS&&workers.len()<MAX_FLOWS*2)?;
             let permit=l.stream_limit.clone().try_acquire_owned().map_err(|_|invalid())?;
             let(dest,_)=parse(&address).await?;
             let exit=checked_exit(l,&dest.host)?;

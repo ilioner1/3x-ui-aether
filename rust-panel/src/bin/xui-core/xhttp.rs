@@ -24,7 +24,8 @@ impl Config{
         fields(v,&["path","mode","host"])?;
         let path=v.get("path").map(string).transpose()?.unwrap_or("/");
         require(path.starts_with('/')&&!path.contains(['?','#']))?;
-        let mode=v["mode"].as_str().unwrap_or("auto");
+        let mode=match v.get("mode"){Some(mode)=>mode.as_str().ok_or_else(invalid)?,None=>"auto"};
+        require(v.get("host").is_none_or(Value::is_string))?;
         require(matches!(mode,""|"auto"|"stream-one"|"stream-up"|"packet-up"))?;
         Ok(Self{base:path.trim_end_matches('/').into(),mode:mode.into(),sessions:Mutex::new(HashMap::new()),budget:Arc::new(Semaphore::new(32*1024*1024))})
     }
@@ -61,7 +62,7 @@ async fn upload(mut rx:mpsc::Receiver<Part>,mut w:tokio::io::WriteHalf<tokio::io
         match msg {
             Part::Stream(body,_keep_open)=>{
                 let mut data=body.into_data_stream();
-                while let Some(chunk)=data.next().await{
+                while let Some(chunk)=timeout(Duration::from_secs(180),data.next()).await?{
                     w.write_all(&chunk.map_err(io::Error::other)?).await?;
                 }
                 return w.shutdown().await;
@@ -196,7 +197,11 @@ pub async fn quic(endpoint:quinn::Endpoint,l:Arc<Listener>,slots:Arc<Semaphore>)
                         }
                         tx.finish().await.map_err(|_|invalid())
                     };
-                    let _=tokio::try_join!(upload,download);
+                    tokio::pin!(upload,download);
+                    tokio::select!{
+                        r=&mut upload=>{if r.is_ok(){let _=download.await;}},
+                        _=&mut download=>{},
+                    }
                 });
             }
         });

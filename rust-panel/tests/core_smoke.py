@@ -113,23 +113,57 @@ def udp_proxy_check(core,config,root,port):
         peer.bind((HOST,0))
         peer.settimeout(5)
         cfg["outbounds"]=[{"protocol":"socks","tag":"proxy","settings":{"servers":[{"address":HOST,"port":listener.getsockname()[1]}]}}]
-        with running(core,cfg,root),socket.create_connection((HOST,port),timeout=5) as c:
-            ip=socket.inet_aton("192.0.2.12")
-            c.sendall(b"\0"+USER.bytes+b"\x00\x02\x01\xbb\x01"+ip)
-            with listener.accept()[0] as proxy,proxy.makefile("rb") as reader,c.makefile("rb") as incoming:
-                proxy.settimeout(5)
-                assert reader.read(3)==bytes([5,1,0])
-                proxy.sendall(bytes([5,0]))
-                assert reader.read(10)==bytes([5,3,0,1])+bytes(6)
-                proxy.sendall(bytes([5,0,0,1])+socket.inet_aton(HOST)+struct.pack("!H",peer.getsockname()[1]))
-                assert incoming.read(2)==bytes(2)
-                c.sendall(b"\0\x04test")
-                msg,addr=peer.recvfrom(100)
-                assert msg==bytes([0,0,0,1])+ip+b"\x01\xbbtest"
-                peer.sendto(msg[:2]+b"\x01"+msg[3:-4]+b"fake",addr)
-                peer.sendto(msg[:-4]+b"back",addr)
-                assert incoming.read(6)==b"\0\x04back"
-    print("PASS VLESS -> SOCKS5 UDP association, destination and fragment checks",flush=True)
+        for mux in (False,True):
+            with running(core,cfg,root),socket.create_connection((HOST,port),timeout=5) as c:
+                ip=socket.inet_aton("192.0.2.12")
+                address=b"\x01\xbb\x01"+ip
+                if mux:
+                    c.sendall(b"\0"+USER.bytes+b"\0\3"+b"\0\x0c\0\1\1\1\2"+address+b"\0\4test")
+                else:
+                    c.sendall(b"\0"+USER.bytes+b"\0\2"+address)
+                with listener.accept()[0] as proxy,proxy.makefile("rb") as reader,c.makefile("rb") as incoming:
+                    proxy.settimeout(5)
+                    assert reader.read(3)==bytes([5,1,0])
+                    proxy.sendall(bytes([5,0]))
+                    assert reader.read(10)==bytes([5,3,0,1])+bytes(6)
+                    proxy.sendall(bytes([5,0,0,1])+socket.inet_aton(HOST)+struct.pack("!H",peer.getsockname()[1]))
+                    assert incoming.read(2)==bytes(2)
+                    if not mux: c.sendall(b"\0\x04test")
+                    msg,addr=peer.recvfrom(100)
+                    assert msg==bytes([0,0,0,1])+ip+b"\x01\xbbtest"
+                    peer.sendto(msg[:2]+b"\x01"+msg[3:-4]+b"fake",addr)
+                    peer.sendto(msg[:-4]+b"back",addr)
+                    if mux: assert incoming.read(14)==b"\0\x0c\0\1\2\1\2"+address
+                    assert incoming.read(6)==b"\0\x04back"
+    print("PASS VLESS UDP and XUDP -> SOCKS5 UDP association, destination and fragment checks",flush=True)
+
+
+def split_order(port, head):
+    import http.client
+    def post(path, data, expected=200):
+        conn=http.client.HTTPConnection(HOST,port,timeout=4)
+        try:
+            conn.request("POST","/stream/"+path,data)
+            res=conn.getresponse()
+            assert res.status==expected, res.status
+            res.read()
+        finally:
+            conn.close()
+    post("test/invalid",b"bad",400)
+    post("test/1",b"second")
+    post("test/1",b"second")
+    post("test/0",head+b"first")
+    conn=http.client.HTTPConnection(HOST,port,timeout=4)
+    try:
+        conn.request("GET","/stream/test")
+        res=conn.getresponse()
+        assert res.status==200
+        assert res.read(13)==bytes(2)+b"firstsecond"
+        post("test/2",b"end")
+        assert res.read(3)==b"end"
+    finally:
+        conn.close()
+    print("PASS XHTTP out-of-order, duplicate and invalid sequence",flush=True)
 
 
 def check(root, echo, core, xray):
@@ -314,6 +348,7 @@ def check(root, echo, core, xray):
         client["outbounds"][0]["streamSettings"]=send
         with running(core, config, root):
             through_xray()
+            if proto=="plain": split_order(vless,vhead)
         print("PASS Xray -> Rust XHTTP",mode,proto)
     config["inbounds"][0].pop("streamSettings")
     original = config["inbounds"][0]

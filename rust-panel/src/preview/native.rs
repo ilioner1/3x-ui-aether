@@ -194,7 +194,24 @@ pub(super) async fn dashboard(state: Preview, csrf: &str) -> HttpResult<Html<Str
                         label {"پورت" input type="number" min="1" max="65535" name="port" required;}
                         label {"پروتکل" select name="protocol" {option {"vless"} option {"vmess"} option {"trojan"} option {"shadowsocks"}}}
                         label {"آدرس شنود" input dir="ltr" name="listen" required value="127.0.0.1";}
-                        label {"تنظیمات انتقال" textarea dir="ltr" name="stream" rows="5" required {r#"{"network":"tcp","security":"none"}"#}}
+                        label {"روش انتقال" select name="preset" {
+                            option value="" {"تنظیمات JSON"}
+                            option value="h2" {"XHTTP · TLS / H2"}
+                            option value="h3" {"XHTTP · QUIC / H3 + H2"}
+                        }}
+                        details {
+                            summary {"تنظیمات XHTTP"}
+                            p {"برای VLESS یا Trojan مسیر گواهی و کلید روی سرور را وارد کنید. برای H3 پورت انتخابی باید روی UDP و TCP در دسترس باشد."}
+                            label {"حالت" select name="xmode" {
+                                @for mode in ["auto","packet-up","stream-up","stream-one"] {option value=(mode) {(mode)}}
+                            }}
+                            label {"مسیر" input name="xpath" dir="ltr" value="/stream";}
+                            label {"Host اختیاری" input name="xhost" dir="ltr";}
+                            label {"فایل گواهی" input name="certfile" dir="ltr" placeholder="/path/fullchain.pem";}
+                            label {"فایل کلید" input name="keyfile" dir="ltr" placeholder="/path/privkey.pem";}
+                            p {"XUDP برای VLESS بدون Flow به‌صورت خودکار تشخیص داده می‌شود. خروجی SOCKS باید UDP را پشتیبانی کند."}
+                        }
+                        label {"تنظیمات انتقال"  textarea dir="ltr" name="stream" rows="5" required {r#"{"network":"tcp","security":"none"}"#}}
                         button name="op" value="inbound" {"ذخیره ورودی"}
                     }
                 }
@@ -239,8 +256,46 @@ pub(super) struct Action {
     listen: String,
     port: u16,
     stream: String,
+    preset: String,
+    xmode: String,
+    xpath: String,
+    xhost: String,
+    certfile: String,
+    keyfile: String,
     uri: String,
     flow: String,
+}
+fn stream_config(input:&Action)->HttpResult<String>{
+    let bad=StatusCode::UNPROCESSABLE_ENTITY;
+    let alpn=match input.preset.as_str(){
+        ""=>return Ok(input.stream.clone()),
+        "h2"=>vec!["h2"],
+        "h3"=>vec!["h3","h2"],
+        _=>return Err(bad),
+    };
+    if !matches!(input.protocol.as_str(),"vless"|"trojan")
+        || !matches!(input.xmode.as_str(),"auto"|"packet-up"|"stream-up"|"stream-one")
+        || !input.xpath.starts_with('/') || input.xpath.contains(['?','#'])
+        || !Path::new(&input.certfile).is_absolute() || !Path::new(&input.keyfile).is_absolute()
+        || (!input.stream.trim().is_empty() && serde_json::from_str::<serde_json::Value>(&input.stream).map_err(|_|bad)?!=json!({"network":"tcp","security":"none"})){
+        return Err(bad);
+    }
+    Ok(json!({"network":"xhttp","security":"tls",
+        "xhttpSettings":{"mode":input.xmode,"host":input.xhost.trim(),"path":input.xpath},
+        "tlsSettings":{"alpn":alpn,"certificates":[{"certificateFile":input.certfile,"keyFile":input.keyfile}]}
+    }).to_string())
+}
+#[test]
+fn xhttp_preset_keeps_custom_configs_separate(){
+    let mut a=Action{protocol:"vless".into(),preset:"h3".into(),xmode:"packet-up".into(),xpath:"/path".into(),
+        certfile:"/cert.pem".into(),keyfile:"/key.pem".into(),..Default::default()};
+    let v:serde_json::Value=serde_json::from_str(&stream_config(&a).unwrap()).unwrap();
+    assert_eq!(v["tlsSettings"]["alpn"],json!(["h3","h2"]));
+    assert_eq!(v["xhttpSettings"]["mode"],"packet-up");
+    a.stream=r#"{"network":"ws"}"#.into();
+    assert!(stream_config(&a).is_err());
+    a.preset.clear();
+    assert_eq!(stream_config(&a).unwrap(),a.stream);
 }
 fn add_inbound(db: &mut Connection, core: &Path, input: Action, owner: i64) -> HttpResult<()> {
     let invalid = StatusCode::UNPROCESSABLE_ENTITY;
@@ -260,6 +315,7 @@ fn add_inbound(db: &mut Connection, core: &Path, input: Action, owner: i64) -> H
     if exists {
         return Err(StatusCode::CONFLICT);
     }
+    let stream=stream_config(&input)?;
     let settings = if input.protocol == "vless" {
         json!({"decryption":"none","clients":[]})
     } else if input.protocol == "shadowsocks" {
@@ -269,7 +325,7 @@ fn add_inbound(db: &mut Connection, core: &Path, input: Action, owner: i64) -> H
     };
     tx.execute("INSERT INTO inbounds (user_id,remark,tag,port,listen,protocol,enable,settings,stream_settings,sniffing,up,down,total,expiry_time)
         VALUES (?1,?2,?2,?3,?4,?5,1,?6,?7,'{}',0,0,0,0)",
-        rusqlite::params![owner,input.tag,input.port,input.listen,input.protocol,settings.to_string(),input.stream]).map_err(internal)?;
+        rusqlite::params![owner,input.tag,input.port,input.listen,input.protocol,settings.to_string(),stream]).map_err(internal)?;
     crate::client_write::check_config(&tx, core)?;
     tx.commit().map_err(internal)
 }
