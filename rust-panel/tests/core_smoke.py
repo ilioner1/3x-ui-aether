@@ -213,6 +213,50 @@ def check(root, echo, core, xray):
         print("PASS Xray -> Rust", name, opts)
     config["inbounds"][0].pop("streamSettings")
     original = config["inbounds"][0]
+    import base64
+    import copy
+    send = {"address":HOST,"port":vless,"users":[{"id":str(USER),"security":"aes-128-gcm"}]}
+    client["outbounds"][0] = {"protocol":"vmess","settings":{"vnext":[send]}}
+    config["inbounds"][0] = inbound("vmess",vless,{"clients":[{"id":str(USER)}]})
+    with running(core,config,root):
+        through_xray()
+    print("PASS Xray -> Rust VMess AEAD",flush=True)
+    flow="xtls-rprx-vision"
+    send["users"]=[{"id":str(USER),"flow":flow,"encryption":"none"}]
+    client["outbounds"][0]={"protocol":"vless","settings":{"vnext":[send]},
+        "streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"localhost",
+        "certificates":[{"certificateFile":str(cert),"usage":"verify"}]}}}
+    item=copy.deepcopy(original)
+    item["settings"]["clients"][0]["flow"]=flow
+    item["streamSettings"]=tls
+    config["inbounds"][0]=item
+    with running(core,config,root):
+        through_xray()
+    print("PASS Xray -> Rust Vision TLS",flush=True)
+    def b64(data):
+        return base64.urlsafe_b64encode(data[-32:]).decode().rstrip("=")
+    priv=subprocess.check_output(["openssl","genpkey","-algorithm","X25519","-outform","DER"])
+    pub=subprocess.check_output(["openssl","pkey","-inform","DER","-pubout","-outform","DER"],input=priv)
+    dest_port=available_port()
+    sid="0123456789abcdef"
+    dest_proc=subprocess.Popen(["openssl","s_server","-accept",f"{HOST}:{dest_port}","-tls1_3",
+        "-cert",cert,"-key",key,"-alpn","h2,http/1.1","-www","-quiet"],stdout=subprocess.DEVNULL)
+    try:
+        with wait_ready(dest_proc,dest_port):
+            pass
+        item["streamSettings"]={"network":"tcp","security":"reality","realitySettings":{
+            "serverNames":["localhost"],"privateKey":b64(priv),"target":f"{HOST}:{dest_port}","shortIds":[sid]}}
+        client["outbounds"][0]["streamSettings"]={"network":"tcp","security":"reality","realitySettings":{
+            "serverName":"localhost","password":b64(pub),"publicKey":b64(pub),"shortId":sid,"fingerprint":"chrome"}}
+        for mode in [flow,""]:
+            item["settings"]["clients"][0]["flow"]=mode
+            send["users"][0]["flow"]=mode
+            with running(core,config,root):
+                through_xray()
+            print("PASS Xray -> Rust REALITY",mode,flush=True)
+    finally:
+        dest_proc.terminate()
+        dest_proc.wait(timeout=5)
     for cipher in ["aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305"]:
         config["inbounds"][0] = inbound("shadowsocks", vless, {"method": cipher, "clients": [
             {"password": "test-only-one", "email": "one"},

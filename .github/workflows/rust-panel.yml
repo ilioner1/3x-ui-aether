@@ -19,7 +19,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust-panel
+          cache-on-failure: true
       - run: cargo test --all-targets
+      - run: CARGO_PROFILE_DEV_DEBUG=0 cargo build --bins
+      - name: Test native protocols before packaging
+        env:
+          LEGACY_RELEASE: https://github.com/ilioner1/3x-ui-aether/releases/download/v3.11.0-aether.16/x-ui-linux-amd64.tar.gz
+          LEGACY_SHA256: 1de4f53281e00c873ecad80b3c5d533a7c655e43ead2bbc2ff986470adb8b7f4
+        run: |
+          curl -fsSL --retry 3 "$LEGACY_RELEASE" -o "$RUNNER_TEMP/legacy.tar.gz"
+          echo "$LEGACY_SHA256  $RUNNER_TEMP/legacy.tar.gz" | sha256sum --check
+          tar -xf "$RUNNER_TEMP/legacy.tar.gz" -C "$RUNNER_TEMP"
+          XUI_DIAGNOSTIC=1 python3 tests/core_smoke.py target/debug/xui-core "$RUNNER_TEMP/x-ui/bin/xray-linux-amd64"
       - run: cargo build --release
       - name: Smoke test against the Xray from the existing panel release
         env:

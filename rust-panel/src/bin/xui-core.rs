@@ -72,7 +72,10 @@ struct Credential {
 }
 #[path = "xui-core/shadows.rs"]
 mod shadows;
+#[path="xui-core/protocol.rs"]
+mod protocol;
 enum Auth {
+    Protocol(protocol::Protocol),
     Shadowsocks(shadows::Users),
     Socks,
     Http,
@@ -194,14 +197,15 @@ fn configure(config: &Value) -> io::Result<Vec<Listener>> {
             require(*sniff == serde_json::json!({}) || sniff["enabled"] == false)?;
         }
         let bind = addr(&i["listen"], &i["port"])?;
-        let transport = i
+        let special=protocol::needed(i);
+        let transport = if special{Transport::default()}else{i
             .get("streamSettings")
             .map(transport)
             .transpose()?
-            .unwrap_or_default();
+            .unwrap_or_default()};
         let tag = string(&i["tag"])?;
         let settings = &i["settings"];
-        let auth = match string(&i["protocol"])? {
+        let auth = if special {Auth::Protocol(protocol::Protocol::new(i,bind)?)}else{match string(&i["protocol"])? {
             "vless" => Auth::Vless(credentials(settings, true, tag)?),
             "shadowsocks" => Auth::Shadowsocks(shadows::Users::parse(settings, tag, bind)?),
             "trojan" => Auth::Trojan(credentials(settings, false, tag)?),
@@ -217,7 +221,7 @@ fn configure(config: &Value) -> io::Result<Vec<Listener>> {
                 }
             }
             _ => return Err(invalid()),
-        };
+        }};
         let (exit, (deny_private, deny_torrent)) =
             rules.get(tag).copied().unwrap_or((default, flags));
         require(tags.insert(tag))?;
@@ -540,6 +544,7 @@ async fn http_upgrade(client: &mut Channel, expected: &str, host: Option<&str>) 
 
 async fn handle(client: TcpStream, listener: Arc<Listener>) -> io::Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    if let Auth::Protocol(p)=&listener.auth{return p.run(client,&listener,deadline).await;}
     let mut client: Channel = if let Some(tls) = &listener.transport.tls {
         Box::new(tokio::time::timeout_at(deadline, tls.accept(client)).await??)
     } else {
@@ -652,6 +657,13 @@ async fn pump(
         filter = false;
     }
 }
+fn checked_exit(listener:&Listener,host:&str)->io::Result<Exit>{
+    if listener.deny_private{
+        if let Ok(ip)=host.parse::<IpAddr>(){require(policy::public(ip))?;}
+        if matches!(listener.exit,Exit::Direct){return Ok(Exit::Public);}
+    }
+    Ok(listener.exit)
+}
 async fn relay(
     mut client: Channel,
     listener: &Listener,
@@ -670,15 +682,7 @@ async fn relay(
         if let Some((meter, person)) = listener.meter.as_ref().zip(user.as_ref()) {
             meter.admit(person, true, 0).await?;
         }
-        let mut exit = listener.exit;
-        if listener.deny_private {
-            if let Ok(ip) = dest.host.parse::<IpAddr>() {
-                require(policy::public(ip))?;
-            }
-            if matches!(exit, Exit::Direct) {
-                exit = Exit::Public;
-            }
-        }
+        let exit=checked_exit(listener,&dest.host)?;
         let remote = dial(dest, exit).await?;
         client.write_all(response).await?;
         Ok::<_, io::Error>((client, remote, user))
@@ -724,6 +728,7 @@ async fn main() -> io::Result<()> {
     let mut bound = Vec::new();
     for mut item in listeners {
         if meter.is_some() {
+            if let Auth::Protocol(p)=&item.auth{require(p.user.as_ref().is_none_or(|u|!u.email.is_empty()))?;}
             if let Auth::Vless(keys) | Auth::Trojan(keys) = &item.auth {
                 require(keys.iter().all(|k| !k.account.email.is_empty()))?;
             }

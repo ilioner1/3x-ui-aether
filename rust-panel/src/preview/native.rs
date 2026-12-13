@@ -188,7 +188,7 @@ pub(super) async fn dashboard(state: Preview, csrf: &str) -> HttpResult<Html<Str
                         (token)
                         label {"نام" input name="tag" required dir="ltr";}
                         label {"پورت" input type="number" min="1" max="65535" name="port" required;}
-                        label {"پروتکل" select name="protocol" {option {"vless"} option {"trojan"} option {"shadowsocks"}}}
+                        label {"پروتکل" select name="protocol" {option {"vless"} option {"vmess"} option {"trojan"} option {"shadowsocks"}}}
                         label {"آدرس شنود" input dir="ltr" name="listen" required value="127.0.0.1";}
                         label {"تنظیمات انتقال" textarea dir="ltr" name="stream" rows="5" required {r#"{"network":"tcp","security":"none"}"#}}
                         button name="op" value="inbound" {"ذخیره ورودی"}
@@ -239,7 +239,7 @@ pub(super) struct Action {
 }
 fn add_inbound(db: &mut Connection, core: &Path, input: Action, owner: i64) -> HttpResult<()> {
     let invalid = StatusCode::UNPROCESSABLE_ENTITY;
-    if !matches!(input.protocol.as_str(), "vless" | "trojan" | "shadowsocks")
+    if !matches!(input.protocol.as_str(), "vless" | "vmess" | "trojan" | "shadowsocks")
         || input.tag.trim().is_empty()
         || input.tag.len() > 128
         || input.port == 0
