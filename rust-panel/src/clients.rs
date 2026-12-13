@@ -156,20 +156,7 @@ pub(crate) fn list(db: &mut Connection, now_ms: i64) -> rusqlite::Result<Vec<Val
         let mut rows = query.query([])?;
         while let Some(row) = rows.next()? {
             let email: String = row.get("email")?;
-            let mut item = Map::new();
-            for &(column, field) in TRAFFIC_INT {
-                item.insert(field.into(), row.get::<_, Option<i64>>(column)?.unwrap_or(0).into());
-            }
-            if let Some((up, down)) = globals.get(&email.to_lowercase()) {
-                for (field, global) in [("up", *up), ("down", *down)] {
-                    let local = item[field].as_i64().unwrap_or_default();
-                    item.insert(field.into(), local.max(global).into());
-                }
-            }
-            item.insert("enable".into(), row.get::<_, Option<bool>>("enable")?.unwrap_or(false).into());
-            item.insert("email".into(), email.clone().into());
-            item.insert("uuid".into(), "".into());
-            item.insert("subId".into(), "".into());
+            let item = traffic_record(row, &email, globals.get(&email.to_lowercase()))?;
             traffic.insert(email, Value::Object(item));
         }
     }
@@ -183,6 +170,44 @@ pub(crate) fn list(db: &mut Connection, now_ms: i64) -> rusqlite::Result<Vec<Val
     }).collect();
     tx.commit()?;
     Ok(result)
+}
+
+fn traffic_record(row: &Row<'_>, email: &str, global_usage: Option<&(i64, i64)>) -> rusqlite::Result<Map<String, Value>> {
+    let mut item = Map::new();
+    for &(column, field) in TRAFFIC_INT {
+        item.insert(field.into(), row.get::<_, Option<i64>>(column)?.unwrap_or(0).into());
+    }
+    if let Some((up, down)) = global_usage {
+        for (field, global) in [("up", *up), ("down", *down)] {
+            let local = item[field].as_i64().unwrap_or_default();
+            item.insert(field.into(), local.max(global).into());
+        }
+    }
+    item.insert("enable".into(), row.get::<_, Option<bool>>("enable")?.unwrap_or(false).into());
+    item.insert("email".into(), email.into());
+    item.insert("uuid".into(), "".into());
+    item.insert("subId".into(), "".into());
+    Ok(item)
+}
+
+pub(crate) fn traffic_by_email(db: &mut Connection, email: &str, now_ms: i64) -> rusqlite::Result<Option<Value>> {
+    let tx = db.transaction()?;
+    let usage = usage_for_email(&tx, email, now_ms)?;
+    let record = tx.query_row(
+        "SELECT t.*, c.uuid AS client_uuid, c.sub_id AS client_sub_id
+         FROM client_traffics AS t JOIN clients AS c ON c.email = t.email
+         WHERE t.email = ?1 ORDER BY t.id LIMIT 1",
+        [email],
+        |row| {
+            let mut item = traffic_record(row, email, Some(&usage))?;
+            for (key, column) in [("uuid", "client_uuid"), ("subId", "client_sub_id")] {
+                item.insert(key.into(), row.get::<_, Option<String>>(column)?.unwrap_or_default().into());
+            }
+            Ok(Value::Object(item))
+        },
+    ).optional()?;
+    tx.commit()?;
+    Ok(record)
 }
 
 fn global_usage(db: &Connection, now_ms: i64) -> rusqlite::Result<BTreeMap<String, (i64, i64)>> {
@@ -409,6 +434,11 @@ mod tests {
              INSERT INTO client_traffics (id,email,up,down,enable) VALUES (10,'first',50,70,1);
              INSERT INTO client_global_traffics VALUES ('first',150,15,100000000), ('first',999,999,1);"#
         ).unwrap();
+        let stats = traffic_by_email(&mut db, "first", 100000000).unwrap().unwrap();
+        assert_eq!(stats["up"], 150);
+        assert_eq!(stats["down"], 70);
+        assert_eq!(stats["subId"], "shared-id");
+        assert!(traffic_by_email(&mut db, "second", 100000000).unwrap().is_none());
         let clients = list(&mut db, 100000000).unwrap();
         assert_eq!(clients[0]["subId"], "shared-id");
         assert_eq!(clients[1]["subId"], "shared-id");

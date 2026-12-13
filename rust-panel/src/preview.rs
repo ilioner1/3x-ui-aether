@@ -109,6 +109,7 @@ fn build_router(
         .route(&route("panel/"), get(panel))
         .route(&route("panel/api"), any(unimplemented_api))
         .route(&route("panel/api/{*path}"), any(unimplemented_api))
+        .route(&route("panel/api/clients/traffic/{email}"), get(client_traffic))
         .route(&route("panel/api/clients/list"), get(list_clients))
         .route(&route("panel/api/clients/export"), get(export_clients))
         .route(&route("panel/api/clients/get"), get(client_by_email_query))
@@ -483,6 +484,20 @@ fn unix_time_millis() -> HttpResult<i64> {
 struct ClientEmailQuery {
     #[serde(default)]
     email: String,
+}
+
+async fn client_traffic(
+    State(state): State<Preview>, headers: HeaderMap, RoutePath(email): RoutePath<String>,
+) -> HttpResult<Response> {
+    if !logged_in(&state, &headers).await? {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let path = state.database.clone();
+    let stats = tokio::task::spawn_blocking(move || {
+        let mut db = open_database(&path).map_err(internal)?;
+        crate::clients::traffic_by_email(&mut db, &email, unix_time_millis()?).map_err(internal)
+    }).await.map_err(internal)??;
+    response(&state, Json(success(stats)), None)
 }
 
 async fn client_by_email_query(

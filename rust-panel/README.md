@@ -60,3 +60,18 @@ The two HTTP listeners become ready after Xray and all configured Aether sidecar
 The first command prints a generated password once. Save it privately. Use it with a JSON POST containing `username` and `password` to `<panel-base-path>/restricted/api/login/office`. The response contains a token to send in an `Authorization: Bearer` header for the restricted API. A restricted owner can manage delegated admins and their quotas. Reading and modifying Xray routing, inbounds and outbounds require the master session. The restricted session cannot list, issue or enable panel API keys.
 
 This preview has an API login. There is no separate browser login page for the restricted role. Account creation is persisted on the staged database. Each migration-preview instance makes its own copy for API changes.
+
+## Native Rust core preview
+
+The Linux archive includes `xui-core`. Supply its absolute path in the Xray binary position of `check-xray-from-sqlite` or `serve-integrated` for a staged database. The supervisor still starts the configured Aether binary separately and converts Aether tags to local SOCKS destinations. The native executable runs independently of Go.
+
+```sh
+./xui-rust-panel check-xray-from-sqlite ./candidate/x-ui.db "$PWD/xui-core"
+./xui-core run -test -c /path/to/rendered.json
+```
+
+The initial TCP implementation accepts VLESS with UUIDs and empty flow, Trojan, and loopback HTTP CONNECT, SOCKS5 CONNECT or mixed listeners. TLS uses a PEM certificate chain and private key. WebSocket supports a single configured path. The first outbound is the default. Field rules select an outbound by inboundTag. Outbound choices are freedom, blackhole and one unauthenticated SOCKS5 server per tag. Failed proxy connections terminate the flow. A failed validation should be investigated before changing any runtime.
+
+The current renderer rejects many deployed configurations, including delegated billing and multi-node state. The native parser rejects unsupported routing selectors, the Xray management API, advanced transports, UDP, Reality, Vision, VMess and encrypted VLESS. Traffic lookups reflect counters stored in SQLite. Live quota accounting and a production migration still require work. Keep this build on a staged copy.
+
+CI runs the same supervisor test with both cores, using a local Aether stand-in. The native test includes an independent Xray client, a loopback echo server, a generated test certificate, invalid credentials, an unreachable SOCKS endpoint and 24 local SOCKS responders with distinct markers. Testing real upstream MASQUE and Psiphon sessions requires a separate environment.

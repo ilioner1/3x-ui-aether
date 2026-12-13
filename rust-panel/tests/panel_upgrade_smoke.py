@@ -288,14 +288,17 @@ def test_upgrade(rust, legacy, frontend, template):
             browser, base = sign_in(rust_origin(child, log), child)
             verify_candidate(browser, base, outbound, routing)
             rust_export = exported_client(browser, base)
+            rust_stats = request(browser, base + "panel/api/clients/traffic/" + CLIENT)
         run(rust, "compare-sqlite", source, candidate)
         check_restricted_owner(rust, candidate, frontend, legacy.parent / "bin/xray-linux-amd64", log)
 
         with process([legacy], root / "legacy-after.log", env=environment, cwd=root) as child:
             browser, base = sign_in(legacy_origin, child)
             legacy_export = exported_client(browser, base)
+            legacy_stats = request(browser, base + "panel/api/clients/traffic/" + CLIENT)
             legacy_body = subscription_at(f"http://127.0.0.1:{sub_port}")
 
+        assert rust_stats == legacy_stats, (rust_stats, legacy_stats)
         assert rust_export == legacy_export, (rust_export, legacy_export)
 
         with process([rust, "serve-subscriptions-preview", candidate, PUBLIC_HOST], log) as child:
