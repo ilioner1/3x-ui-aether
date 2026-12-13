@@ -99,14 +99,18 @@ SELECT c.total_gb, t.total, COALESCE(t.up,0), COALESCE(t.down,0),
        COALESCE((SELECT MAX(up) FROM client_global_traffics WHERE email=c.email AND updated_at>=?4),0),
        COALESCE((SELECT MAX(down) FROM client_global_traffics WHERE email=c.email AND updated_at>=?4),0),
        COALESCE(c.uuid,''), COALESCE(c.password,''), i.id, t.id, COALESCE(i.total,0),
-       COALESCE(i.up,0), COALESCE(i.down,0)
+       COALESCE(i.up,0), COALESCE(i.down,0), d.id, a.id, a.quota_bytes, a.used_bytes, d.used_bytes
 FROM clients c JOIN client_inbounds ci ON ci.client_id=c.id
 JOIN inbounds i ON i.id=ci.inbound_id JOIN client_traffics t ON t.email=c.email
+LEFT JOIN delegated_clients d ON d.client_id=c.id OR (d.client_id IS NULL AND d.initial_email=c.email)
+LEFT JOIN delegated_admins a ON a.id=d.admin_id
 WHERE c.email=?1 AND i.tag=?2 AND c.enable=1 AND t.enable=1 AND i.enable=1
 AND (COALESCE(c.expiry_time,0)<=0 OR c.expiry_time>?3)
 AND (COALESCE(t.expiry_time,0)<=0 OR t.expiry_time>?3)
 AND (COALESCE(i.expiry_time,0)<=0 OR i.expiry_time>?3)
-AND NOT EXISTS (SELECT 1 FROM delegated_clients d WHERE d.client_id=c.id)";
+AND (d.id IS NULL OR (a.enabled=1 AND a.used_bytes>=0 AND a.used_bytes<a.quota_bytes
+    AND d.used_bytes>=0 AND EXISTS (SELECT 1 FROM delegated_inbound_grants g
+        WHERE g.group_id=a.group_id AND g.inbound_id=i.id)))";
 
 fn account_bytes(db: &Transaction<'_>, request: &Charge, now: i64) -> rusqlite::Result<usize> {
     use sha2::{Digest, Sha256};
@@ -143,6 +147,12 @@ fn account_bytes(db: &Transaction<'_>, request: &Charge, now: i64) -> rusqlite::
             allowed = allowed.min(limit.saturating_sub(current));
         }
     }
+    let ledger = row.get::<_, Option<i64>>(13)?;
+    let admin = value(14)?;
+    if ledger.is_some() {
+        allowed = allowed.min(value(15)?.saturating_sub(value(16)?));
+        allowed = allowed.min(i64::MAX - value(17)?);
+    }
     let inbound = value(8)?;
     let traffic = value(9)?;
     if allowed <= 0 || rows.next()?.is_some() {
@@ -150,6 +160,13 @@ fn account_bytes(db: &Transaction<'_>, request: &Charge, now: i64) -> rusqlite::
     }
     if request.bytes == 0 {
         return Ok(1);
+    }
+    if let Some(id) = ledger {
+        if db.execute("UPDATE delegated_clients SET used_bytes=used_bytes+?1 WHERE id=?2",(allowed,id))? != 1
+            || db.execute("UPDATE delegated_admins SET used_bytes=used_bytes+?1 WHERE id=?2",(allowed,admin))? != 1
+        {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
     }
     let (up, down) = if request.upload {
         (allowed, 0)

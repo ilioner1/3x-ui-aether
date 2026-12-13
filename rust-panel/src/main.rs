@@ -42,7 +42,7 @@ fn main() -> ExitCode {
                 };
                 supervise_xray(
                     xray.as_ref(), aether.as_ref(), state.as_ref(), work.as_ref(),
-                    runtime_config::from_sqlite(database)?, Some(database.to_path_buf()), Some(http),
+                    if native {runtime_config::for_metered_runtime(database)?} else {runtime_config::from_sqlite(database)?}, Some(database.to_path_buf()), Some(http),
                 )
             })(),
         #[cfg(target_os = "linux")]
@@ -252,6 +252,7 @@ fn supervise_xray(
         let xray_binary_for_reload = xray_binary.clone();
         let changes = http.as_ref().map(|h| h.changes.clone()).unwrap_or_default();
         let accounting = if http.as_ref().is_some_and(|h| h.native) { database.clone() } else { None };
+        let metered = accounting.is_some();
         let start = move |config| xray::Runtime::start(
             &xray_binary, &aether_binary, &aether_state, &runtime_dir,
             "live", config, Duration::from_secs(30), accounting.as_deref(),
@@ -293,7 +294,7 @@ fn supervise_xray(
                 } => {
                     let Some(database) = database.clone() else { continue; };
                     let candidate = tokio::task::spawn_blocking(move || {
-                        runtime_config::from_sqlite(&database).map_err(|_| ())
+                        (if metered {runtime_config::for_metered_runtime(&database)} else {runtime_config::from_sqlite(&database)}).map_err(|_| ())
                     }).await?;
                     let Ok(candidate) = candidate else {
                         eprintln!("Reload rejected while reading SQLite; previous configuration retained");
@@ -343,7 +344,7 @@ fn supervise_xray(
 }
 
 fn check_xray_from_sqlite(database: &Path, binary: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let value = runtime_config::from_sqlite(database)?;
+    let value = runtime_config::for_metered_runtime(database)?;
     let scratch = tempfile::tempdir()?;
     xray::check(binary, scratch.path(), "live", value)?;
     println!("Xray accepted the configuration rendered from SQLite.");

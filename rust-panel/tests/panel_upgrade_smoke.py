@@ -295,6 +295,26 @@ def exercise_native(rust, candidate, frontend, template, root):
                 call.result()
         counters = stats(CLIENT)
         assert (counters["up"], counters["down"]) == (53, 65), counters
+        with sqlite3.connect(candidate) as db:
+            db.execute("INSERT INTO delegated_groups(id,name) VALUES(101,'lab')")
+            db.execute("""INSERT INTO delegated_admins(id,username,password_hash,group_id,enabled,quota_bytes,used_bytes,session_epoch)
+                          VALUES(101,'lab','disabled-test-hash',101,1,10,0,1)""")
+            db.execute("""INSERT INTO delegated_clients(admin_id,client_id,initial_email,label,used_bytes)
+                          SELECT 101,id,email,'test',0 FROM clients WHERE email=?""",(CLIENT,))
+        rejected(port, header(UUID))
+        with sqlite3.connect(candidate) as db:
+            db.execute("INSERT INTO delegated_inbound_grants(group_id,inbound_id) VALUES(101,?)",(inbound,))
+        transfer(port, header(UUID), b"\0\0", b"hello")
+        rejected(port, header(UUID))
+        with sqlite3.connect(candidate) as db:
+            assert db.execute("SELECT used_bytes FROM delegated_admins WHERE id=101").fetchone()==(10,)
+            assert db.execute("SELECT used_bytes FROM delegated_clients WHERE admin_id=101").fetchone()==(10,)
+            db.execute("UPDATE delegated_admins SET quota_bytes=50 WHERE id=101")
+        transfer(port, header(UUID), b"\0\0", b"hello")
+        with sqlite3.connect(candidate) as db:
+            db.execute("DELETE FROM delegated_inbound_grants WHERE group_id=101")
+        rejected(port, header(UUID))
+        print("PASS delegated grant, atomic client/admin ledger, exhaustion, top-up and revocation")
         user = str(uuid.uuid4())
         request(browser, base + "panel/api/clients/add", {
             "client": {"email": "limited", "id": user, "totalGB": 10}, "inboundIds": [inbound]},

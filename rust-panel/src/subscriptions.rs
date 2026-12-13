@@ -145,7 +145,7 @@ fn render(db: &mut Connection, id: &str, host: &str, format:Format) -> Result<(S
     }
     let extra: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM client_external_links AS l JOIN clients AS c ON c.id=l.client_id WHERE c.sub_id=?1)
-             OR EXISTS(SELECT 1 FROM delegated_clients AS d JOIN clients AS c ON (c.id=d.client_id OR c.email=d.initial_email) WHERE c.sub_id=?1)",
+",
         [id], |row| row.get(0),
     ).map_err(internal)?;
     if extra {
@@ -186,6 +186,13 @@ fn render(db: &mut Connection, id: &str, host: &str, format:Format) -> Result<(S
              JOIN inbounds AS i ON i.id=ci.inbound_id
              LEFT JOIN client_traffics AS t ON t.email=c.email
              WHERE c.sub_id=?1 AND i.enable=1 AND COALESCE(i.exclude_from_sub,0)=0
+               AND NOT EXISTS (
+                 SELECT 1 FROM delegated_clients d LEFT JOIN delegated_admins a ON a.id=d.admin_id
+                 WHERE (d.client_id=c.id OR (d.client_id IS NULL AND d.initial_email=c.email))
+                 AND (a.id IS NULL OR COALESCE(a.enabled,0)<>1 OR COALESCE(a.used_bytes,-1)<0
+                   OR a.used_bytes>=COALESCE(a.quota_bytes,0)
+                   OR NOT EXISTS(SELECT 1 FROM delegated_inbound_grants g
+                                 WHERE g.group_id=a.group_id AND g.inbound_id=i.id)))
              ORDER BY i.sub_sort_index, i.id, c.id LIMIT 513",
         ).map_err(internal)?;
         let mut rows = rows.query([id]).map_err(internal)?;
@@ -627,7 +634,9 @@ mod tests {
              CREATE TABLE hosts (inbound_id INTEGER);
              CREATE TABLE inbound_fallbacks (child_id INTEGER);
              CREATE TABLE client_external_links (client_id INTEGER);
-             CREATE TABLE delegated_clients (client_id INTEGER, initial_email TEXT);
+             CREATE TABLE delegated_clients (client_id INTEGER, initial_email TEXT, admin_id INTEGER);
+             CREATE TABLE delegated_admins (id INTEGER, enabled INTEGER, used_bytes INTEGER, quota_bytes INTEGER, group_id INTEGER);
+             CREATE TABLE delegated_inbound_grants (group_id INTEGER, inbound_id INTEGER);
              INSERT INTO settings VALUES (1,'subPath','/legacy/sub/'),(2,'subEncrypt','true'),
                  (3,'subTitle','Existing profile'),(4,'subUpdates','5');
              INSERT INTO clients VALUES (4,'test','old-id','existing-uuid','',0,1,0,0,'','');

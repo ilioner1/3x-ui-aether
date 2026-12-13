@@ -8,9 +8,20 @@ use crate::xray_settings::{default_template, parse_template};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 pub fn from_sqlite(path: &Path) -> Result<Value> {
+    load_database(path,false)
+}
+
+pub fn for_metered_runtime(path:&Path)->Result<Value>{
+    load_database(path,true)
+}
+
+fn load_database(path:&Path,metered:bool)->Result<Value>{
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(std::time::Duration::from_secs(2))?;
     let tx = db.transaction()?;
+    if !metered && tx.query_row("SELECT EXISTS(SELECT 1 FROM delegated_clients)",[],|row|row.get::<_,bool>(0))?{
+        return Err(unsupported("Delegated billing requires serve-native"));
+    }
     let config = render_now(&tx)?;
     tx.commit()?;
     Ok(config)
@@ -47,12 +58,11 @@ fn render(db: &Connection, now_ms: i64) -> Result<Value> {
     }
     if db.query_row(
         "SELECT EXISTS(SELECT 1 FROM outbound_subscriptions WHERE enabled = 1)
-             OR EXISTS(SELECT 1 FROM delegated_clients WHERE client_id IS NOT NULL)
              OR EXISTS(SELECT 1 FROM inbound_fallbacks)
              OR EXISTS(SELECT 1 FROM nodes)",
         [], |row| row.get::<_, bool>(0),
     )? {
-        return Err(unsupported("This database uses managed peers, fallbacks, external outbounds or delegated traffic limits"));
+        return Err(unsupported("This database uses managed peers, fallbacks, external outbounds or external state"));
     }
     if config["outbounds"].as_array().into_iter().flatten().any(|outbound|
         outbound["protocol"] == "amneziawg") {
