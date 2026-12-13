@@ -1,10 +1,10 @@
 //! Native TCP data plane for the panel supervisor.
+#[path = "xui-core/http2.rs"]
+mod http2;
 #[path = "xui-core/policy.rs"]
 mod policy;
 #[path = "xui-core/usage.rs"]
 mod usage;
-#[path="xui-core/http2.rs"]
-mod http2;
 use serde_json::Value;
 use sha2::{Digest, Sha224};
 use std::{
@@ -81,7 +81,7 @@ struct Listener {
     meter: Option<Meter>,
     deny_private: bool,
     deny_torrent: bool,
-    stream_limit:Arc<Semaphore>,
+    stream_limit: Arc<Semaphore>,
     transport: Transport,
     bind: SocketAddr,
     auth: Auth,
@@ -171,7 +171,7 @@ fn configure(config: &Value) -> io::Result<Vec<Listener>> {
             }
         }
     }
-    let stream_limit=Arc::new(Semaphore::new(2048));
+    let stream_limit = Arc::new(Semaphore::new(2048));
     let mut result = Vec::new();
     let mut tags = std::collections::HashSet::new();
     for i in list(&config["inbounds"])? {
@@ -218,7 +218,7 @@ fn configure(config: &Value) -> io::Result<Vec<Listener>> {
             rules.get(tag).copied().unwrap_or((default, flags));
         require(tags.insert(tag))?;
         result.push(Listener {
-            stream_limit:stream_limit.clone(),
+            stream_limit: stream_limit.clone(),
             transport,
             bind,
             auth,
@@ -395,46 +395,60 @@ type Channel = Box<dyn Duplex>;
 struct Transport {
     tls: Option<TlsAcceptor>,
     ws: Option<String>,
-    host:Option<String>,
-    upgrade:Option<String>,
-    grpc:Option<String>,
-    xhttp:Option<String>,
+    host: Option<String>,
+    upgrade: Option<String>,
+    grpc: Option<String>,
+    xhttp: Option<String>,
 }
 fn transport(stream: &Value) -> io::Result<Transport> {
     fields(
         stream,
-        &["network","security","tlsSettings","wsSettings","httpupgradeSettings","grpcSettings","xhttpSettings"],
+        &[
+            "network",
+            "security",
+            "tlsSettings",
+            "wsSettings",
+            "httpupgradeSettings",
+            "grpcSettings",
+            "xhttpSettings",
+        ],
     )?;
     let mut transport = Transport::default();
     match stream["network"].as_str() {
         Some("raw" | "tcp") if stream["wsSettings"].is_null() => {}
-        Some("grpc")=>{
-            let grpc=&stream["grpcSettings"];
-            fields(grpc,&["serviceName","multiMode"])?;
-            let service=string(&grpc["serviceName"])?;
+        Some("grpc") => {
+            let grpc = &stream["grpcSettings"];
+            fields(grpc, &["serviceName", "multiMode"])?;
+            let service = string(&grpc["serviceName"])?;
             require(!service.contains('/'))?;
-            transport.grpc=Some(service.to_owned());
+            transport.grpc = Some(service.to_owned());
         }
-        Some("xhttp")=>{
-            let x=&stream["xhttpSettings"];
-            fields(x,&["path","mode"])?;
-            require(x["mode"]=="stream-one")?;
-            let path=string(&x["path"])?;
+        Some("xhttp") => {
+            let x = &stream["xhttpSettings"];
+            fields(x, &["path", "mode"])?;
+            require(x["mode"] == "stream-one")?;
+            let path = string(&x["path"])?;
             require(path.starts_with('/'))?;
-            transport.xhttp=Some(path.to_owned());
+            transport.xhttp = Some(path.to_owned());
         }
-        Some("httpupgrade")=>{
-            let up=&stream["httpupgradeSettings"];
-            fields(up,&["path","host"])?;
-            let path=string(&up["path"])?;
+        Some("httpupgrade") => {
+            let up = &stream["httpupgradeSettings"];
+            fields(up, &["path", "host"])?;
+            let path = string(&up["path"])?;
             require(path.starts_with('/'))?;
-            transport.upgrade=Some(path.to_owned());
-            transport.host=up["host"].as_str().filter(|s|!s.is_empty()).map(str::to_owned);
+            transport.upgrade = Some(path.to_owned());
+            transport.host = up["host"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
         }
         Some("ws") => {
             let ws = &stream["wsSettings"];
-            fields(ws,&["path","host"])?;
-            transport.host=ws["host"].as_str().filter(|s|!s.is_empty()).map(str::to_owned);
+            fields(ws, &["path", "host"])?;
+            transport.host = ws["host"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             let path = string(&ws["path"])?;
             require(path.starts_with('/') && !path.contains(['?', '#']))?;
             transport.ws = Some(path.to_owned());
@@ -465,9 +479,11 @@ fn transport(stream: &Value) -> io::Result<Transport> {
                 cfg.alpn_protocols.push(name.as_bytes().to_vec());
             }
         }
-        if transport.grpc.is_some() || transport.xhttp.is_some(){
-            require(cfg.alpn_protocols.is_empty() || cfg.alpn_protocols.iter().any(|p|p==b"h2"))?;
-            cfg.alpn_protocols=vec![b"h2".to_vec()];
+        if transport.grpc.is_some() || transport.xhttp.is_some() {
+            require(
+                cfg.alpn_protocols.is_empty() || cfg.alpn_protocols.iter().any(|p| p == b"h2"),
+            )?;
+            cfg.alpn_protocols = vec![b"h2".to_vec()];
         }
         transport.tls = Some(TlsAcceptor::from(Arc::new(cfg)));
     } else {
@@ -479,23 +495,36 @@ fn transport(stream: &Value) -> io::Result<Transport> {
     Ok(transport)
 }
 
-async fn http_upgrade(client:&mut Channel, expected:&str, host:Option<&str>)->io::Result<()>{
-    let mut buf=Vec::new();
-    while !buf.ends_with(b"\r\n\r\n"){
-        require(buf.len()<16384)?;
+async fn http_upgrade(client: &mut Channel, expected: &str, host: Option<&str>) -> io::Result<()> {
+    let mut buf = Vec::new();
+    while !buf.ends_with(b"\r\n\r\n") {
+        require(buf.len() < 16384)?;
         buf.push(client.read_u8().await?);
     }
-    let mut headers=[httparse::EMPTY_HEADER;64];
-    let mut request=httparse::Request::new(&mut headers);
-    require(request.parse(&buf).map_err(|_|invalid())?.is_complete())?;
-    require(request.method==Some("GET") && request.path.and_then(|p|p.split('?').next())==Some(expected))?;
-    let get=|name:&str|request.headers.iter().find(|h|h.name.eq_ignore_ascii_case(name)).map(|h|h.value);
-    if let Some(host)=host{require(get("host")==Some(host.as_bytes()))?;}
-    require(get("upgrade").is_some_and(|v|v.eq_ignore_ascii_case(b"websocket")))?;
-    require(get("connection").is_some_and(|v|v.eq_ignore_ascii_case(b"upgrade")))?;
-    let mut response=String::from("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n");
-    if let Some(key)=get("sec-websocket-key"){
-        let accept=tokio_tungstenite::tungstenite::handshake::derive_accept_key(key);
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut request = httparse::Request::new(&mut headers);
+    require(request.parse(&buf).map_err(|_| invalid())?.is_complete())?;
+    require(
+        request.method == Some("GET")
+            && request.path.and_then(|p| p.split('?').next()) == Some(expected),
+    )?;
+    let get = |name: &str| {
+        request
+            .headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+            .map(|h| h.value)
+    };
+    if let Some(host) = host {
+        require(get("host") == Some(host.as_bytes()))?;
+    }
+    require(get("upgrade").is_some_and(|v| v.eq_ignore_ascii_case(b"websocket")))?;
+    require(get("connection").is_some_and(|v| v.eq_ignore_ascii_case(b"upgrade")))?;
+    let mut response = String::from(
+        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n",
+    );
+    if let Some(key) = get("sec-websocket-key") {
+        let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key);
         response.push_str(&format!("Sec-WebSocket-Accept: {accept}\r\n"));
     }
     response.push_str("\r\n");
@@ -510,16 +539,24 @@ async fn handle(client: TcpStream, listener: Arc<Listener>) -> io::Result<()> {
         Box::new(client)
     };
     if listener.transport.grpc.is_some() || listener.transport.xhttp.is_some() {
-        return http2::run(client,listener,deadline).await;
+        return http2::run(client, listener, deadline).await;
     }
-    if let Some(path)=listener.transport.upgrade.as_deref(){
-        tokio::time::timeout_at(deadline,http_upgrade(&mut client,path,listener.transport.host.as_deref())).await??;
+    if let Some(path) = listener.transport.upgrade.as_deref() {
+        tokio::time::timeout_at(
+            deadline,
+            http_upgrade(&mut client, path, listener.transport.host.as_deref()),
+        )
+        .await??;
     }
     let Some(path) = listener.transport.ws.as_deref() else {
         return relay(client, &listener, deadline).await;
     };
     let verify = |req: &Request, res: Response| {
-        let host_ok=listener.transport.host.as_ref().is_none_or(|host|req.headers().get("host").is_some_and(|h|h.as_bytes()==host.as_bytes()));
+        let host_ok = listener.transport.host.as_ref().is_none_or(|host| {
+            req.headers()
+                .get("host")
+                .is_some_and(|h| h.as_bytes() == host.as_bytes())
+        });
         if req.uri().path() == path && host_ok {
             Ok(res)
         } else {
@@ -702,7 +739,9 @@ async fn main() -> io::Result<()> {
                 let listener = listener.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let _ = handle(client, listener).await;
+                    if let Err(e)=handle(client, listener).await {
+                        if std::env::var_os("XUI_DIAGNOSTIC").is_some(){eprintln!("Transport: {:?}",e.kind());}
+                    }
                 });
             }
         });

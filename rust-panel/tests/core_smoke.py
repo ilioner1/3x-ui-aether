@@ -190,6 +190,7 @@ def check(root, echo, core, xray):
     print("PASS VLESS TLS, Trojan WebSocket TLS, wrong path and split WebSocket messages")
     for inbound_config in config["inbounds"]:
         inbound_config.pop("streamSettings", None)
+    os.environ["XUI_DIAGNOSTIC"] = "1"
     os.environ["SSL_CERT_FILE"] = str(cert)
     for name, opts in [
         ("httpupgrade", {"path": "/test"}),
@@ -202,7 +203,9 @@ def check(root, echo, core, xray):
         send = dict(stream)
         if name == "xhttp":
             stream.update(security="tls", tlsSettings=tls["tlsSettings"])
-            send.update(security="tls", tlsSettings={"serverName": "localhost", "alpn": ["h2"]})
+            send.update(security="tls", tlsSettings={"serverName": "localhost", "alpn": ["h2"],
+                "certificates": [{"certificateFile": str(cert), "usage": "verify"}]})
+            client["log"] = {"loglevel": "info"}
         config["inbounds"][0]["streamSettings"] = stream
         client["outbounds"][0]["streamSettings"] = send
         with running(core, config, root):
