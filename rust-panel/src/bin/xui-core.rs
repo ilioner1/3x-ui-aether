@@ -3,6 +3,8 @@
 mod http2;
 #[path="xui-core/xhttp.rs"]
 mod xhttp;
+#[path="xui-core/xudp.rs"]
+mod xudp;
 #[path = "xui-core/policy.rs"]
 mod policy;
 #[path = "xui-core/usage.rs"]
@@ -313,15 +315,16 @@ async fn request(
     s: &mut (impl AsyncRead + AsyncWrite + Unpin),
     auth: &Auth,
     account: &mut Option<Arc<Account>>,
-    datagram:&mut bool,
+    command_type:&mut u16,
 ) -> io::Result<(Target, &'static [u8])> {
     match auth {
         Auth::Vless(keys) => {
             require(s.read_u8().await? == 0)?;
             authenticate(s, keys, account, 16).await?;
             let command=s.read_u16().await?;
-            require(matches!(command,1|2))?;
-            *datagram=command==2;
+            require(matches!(command,1..=3))?;
+            *command_type=command;
+            if command==3{return Ok((Target{host:String::new(),port:0},&[0,0]));}
             Ok((target(s, true).await?, &[0, 0]))
         }
         Auth::Trojan(keys) => {
@@ -698,25 +701,30 @@ async fn relay(
 ) -> io::Result<()> {
     let mut user = None;
     let (mut client, remote, user) = tokio::time::timeout_at(deadline, async move {
-        let mut datagram=false;
+        let mut command_type=1;
         let (dest, response) = if let Auth::Shadowsocks(users) = &listener.auth {
             let (decrypted, dest, account) = users.accept(client).await?;
             client = decrypted;
             user = Some(account);
             (dest, &[] as &[u8])
         } else {
-            request(&mut client, &listener.auth, &mut user,&mut datagram).await?
+            request(&mut client, &listener.auth, &mut user,&mut command_type).await?
         };
         if let Some((meter, person)) = listener.meter.as_ref().zip(user.as_ref()) {
             meter.admit(person, true, 0).await?;
         }
+        if command_type==3{
+            client.write_all(response).await?;
+            return Ok((client,None,user));
+        }
         let exit=checked_exit(listener,&dest.host)?;
-        let remote=if datagram{Err(udp::Association::open(dest,exit).await?)}else{Ok(dial(dest,exit).await?)};
+        let remote=if command_type==2{Err(udp::Association::open(dest,exit).await?)}else{Ok(dial(dest,exit).await?)};
         client.write_all(response).await?;
-        Ok::<_, io::Error>((client, remote, user))
+        Ok::<_, io::Error>((client, Some(remote), user))
     })
     .await??;
     let account = listener.meter.as_ref().zip(user.as_ref());
+    let Some(remote)=remote else{return xudp::run(client,listener,user).await;};
     let mut remote=match remote{Ok(s)=>s,Err(udp)=>return udp.run(client,account,listener.deny_torrent).await};
     if account.is_none() && !listener.deny_torrent {
         copy_bidirectional(&mut client, &mut remote).await?;

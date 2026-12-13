@@ -50,7 +50,7 @@ To withdraw this instance run `systemctl disable --now xui-native`. This leaves 
 ## Coverage
 
 * Rust-rendered Persian login, customer management, inbound creation and template editing. Managed writes validate the rendered configuration and trigger a supervisor reload. Reload can interrupt existing connections. A failed start can leave the stored configuration different from the running generation.
-* TCP VLESS with empty flow, fixed-target VLESS UDP (direct or SOCKS5 UDP ASSOCIATE), Trojan, classic Shadowsocks AEAD TCP, loopback HTTP CONNECT, SOCKS5 CONNECT and mixed. Transport coverage includes TCP, standard TLS with PEM files, WebSocket, HTTPUpgrade, gRPC and XHTTP stream-one over TLS/H2. See tests/core_smoke.py for the exact combinations.
+* TCP VLESS with empty flow, fixed-target VLESS UDP (direct or SOCKS5 UDP ASSOCIATE), Trojan, classic Shadowsocks AEAD TCP, loopback HTTP CONNECT, SOCKS5 CONNECT and mixed. Transport coverage includes TCP, standard TLS with PEM files, WebSocket, HTTPUpgrade, gRPC and XHTTP stream-one, packet-up and stream-up over TLS/H2 or QUIC/H3, plus plain HTTP packet-up. See tests/core_smoke.py for the exact combinations.
 * Default outbound and inboundTag rules, freedom, blackhole and single SOCKS5 server per outbound. Managed usage charges the customer, inbound and linked reseller ledgers in one SQLite transaction, checks group grants and rejects exhausted accounts. Managed usage checks the local DB before forwarding. A failed downstream write can leave reserved bytes counted. Existing Go gRPC administration is not served.
 * Raw subscription links follow subEncrypt. For supported VLESS and Trojan links append ?format=json for an array of Xray profiles or ?format=clash for a JSON object containing a proxies list. These are explicit exports with a limited transport matrix, not legacy auto-detection. Unsupported combinations fail rather than silently dropping options.
 * VMess AEAD, VLESS REALITY and Vision are handled by an in-process Rust adapter built from cfal/shoes (MIT, see LICENSE-shoes). TCP only for these transports. The per-listener admission limits are 256 VMess or 4096 VLESS profiles on these handlers. Configure one common flow per listener. Each handshake carries its selected account index through the same task into the quota meter. REALITY uses the explicitly configured TLS target (hostname and port, IP literals are rejected) for its handshake. Proxy traffic still goes through the panel's outbound and quota checks. Unsupported configurations are rejected. Missing native parity includes multiplexed UDP, QUIC, other XHTTP modes, full routing, multi-node and full reseller administration, full legacy UI and bot APIs. Restricted owners have a separate API. No production cutover or automated reverse migration is included.
@@ -59,3 +59,13 @@ To withdraw this instance run `systemctl disable --now xui-native`. This leaves 
 ## Build
 
 On Linux with stable Rust, Go for the optional external Psiphon build only, git, cmake and a C toolchain, run `bash prepare-protocols.sh` first. The script fetches the exact revision and copies the panel adapter to the ignored vendor directory. Then run `cargo test --all-targets` and `cargo build --release` in rust-panel. The native binaries are under target/release. The separate preview artifact includes the legacy web assets.
+
+### Native XHTTP and datagrams
+
+Use network xhttp with xhttpSettings.path, optional host and mode (auto, packet-up, stream-up or stream-one). Sessions are scoped to one listener. Standard path-based session and sequence IDs only. No custom placement, external downloadSettings or padding overrides. Raw and JSON subscriptions preserve these settings. Clash export rejects this transport.
+
+To enable HTTP/3, configure TLS with alpn ["h3","h2"] and allow both UDP and TCP on that port. A client with ["h3"] forces QUIC. This does not implement the deprecated standalone network "quic". Test both paths before changing production.
+
+VLESS with empty flow accepts command 2 and the UDP subset of command 3 (XUDP). Up to 16 session IDs and 16 simultaneous destination associations per connection, 120 second idle expiry. Global IDs are parsed but never reused across connections. No TCP mux or cross-connection migration. The same outbound policy, quota checks and UDP ASSOCIATE requirements apply as for fixed-target UDP. A SOCKS endpoint must support UDP. No automatic direct fallback.
+
+The CI echo benchmark measures 256 local VLESS transfers at 32 workers. It does not measure WAN, WARP or sustained production load.

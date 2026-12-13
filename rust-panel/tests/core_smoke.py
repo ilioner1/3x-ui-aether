@@ -14,6 +14,8 @@ import sys
 import tempfile
 import threading
 import uuid
+import time
+socketserver.ThreadingTCPServer.request_queue_size=128
 from runtime_smoke import available_port, wait_ready
 
 HOST = "127.0.0.1"
@@ -36,7 +38,7 @@ def running(binary, config, root):
     with subprocess.Popen([binary, "run", "-c", path]) as proc:
         try:
             with wait_ready(proc, config["inbounds"][0]["port"]):
-                yield
+                yield proc
         finally:
             proc.terminate()
             proc.wait(timeout=5)
@@ -150,7 +152,7 @@ def check(root, echo, core, xray):
         "outbounds": [{"tag": "direct", "protocol": "freedom"}],
     }
     payload = bytes(range(256)) * 512
-    with running(core, config, root):
+    with running(core, config, root) as proc:
         rejected(vless, b"\0" + uuid.uuid4().bytes + vhead[17:])
         rejected(trojan, b"0" * 56 + thead[56:])
         assert not echo.contacted.is_set()
@@ -167,6 +169,34 @@ def check(root, echo, core, xray):
                     assert msg==packet
                     peer.sendto(msg[::-1],addr)
                     assert f.read(2)==struct.pack("!H",len(msg)) and f.read(len(msg))==msg[::-1]
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as a, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as b, socket.create_connection((HOST,vless),timeout=5) as c:
+            for peer in (a,b):
+                peer.bind((HOST,0))
+                peer.settimeout(3)
+            c.sendall(b"\0"+USER.bytes+b"\0\3")
+            with c.makefile("rb") as f:
+                assert f.read(2)==bytes(2)
+                for sid,status,peer,explicit in [(0,1,a,True),(1,1,b,True),(0,2,b,True),(0,2,a,False)]:
+                    addr=struct.pack("!H",peer.getsockname()[1])+dest[:-2]
+                    meta=struct.pack("!HBB",sid,status,1)+(b"\2"+addr if explicit else b"")+(bytes(8) if status==1 else b"")
+                    msg=os.urandom(1200)
+                    c.sendall(struct.pack("!H",len(meta))+meta+struct.pack("!H",len(msg))+msg)
+                    packet,source=peer.recvfrom(65536)
+                    assert packet==msg
+                    peer.sendto(packet[::-1],source)
+                    head=struct.pack("!HHBBB",len(addr)+5,sid,2,1,2)+addr+struct.pack("!H",len(msg))
+                    assert f.read(len(head))==head and f.read(len(msg))==msg[::-1]
+        print("PASS XUDP two sessions, per-packet target and implicit destination",flush=True)
+        def stress(i):
+            start=time.perf_counter()
+            transfer(vless,vhead,bytes(2),payload)
+            return (time.perf_counter()-start)*1000
+        started=time.perf_counter()
+        with concurrent.futures.ThreadPoolExecutor(32) as pool:
+            samples=sorted(pool.map(stress,range(256)))
+        elapsed=time.perf_counter()-started
+        rss=next(row for row in pathlib.Path(f"/proc/{proc.pid}/status").read_text().splitlines() if row.startswith("VmRSS"))
+        print(f"PASS loopback VLESS 32 workers 256 x 128KiB echo {elapsed:.3f}s p95={samples[243]:.2f}ms {rss}",flush=True)
         print("PASS VLESS UDP framing and full-duplex payloads",flush=True)
         transfer(trojan, thead, b"", payload)
         transfer(mixed, http, b"HTTP/1.1 200 Connection Established\r\n\r\n", payload)
@@ -190,6 +220,23 @@ def check(root, echo, core, xray):
                     assert reader.read(len(payload)) == payload
     
         through_xray()
+        client["inbounds"][0]["settings"]["udp"]=True
+        with running(xray,client,root), socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as peer, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as app, socket.create_connection((HOST,local),timeout=5) as ctl:
+            peer.bind((HOST,0))
+            peer.settimeout(5)
+            app.settimeout(5)
+            ctl.sendall(b"\5\1\0")
+            assert ctl.recv(2,socket.MSG_WAITALL)==b"\5\0"
+            ctl.sendall(b"\5\3\0\1"+bytes(6))
+            reply=ctl.recv(10,socket.MSG_WAITALL)
+            assert reply[:4]==b"\5\0\0\1"
+            for packet in (b"xudp",os.urandom(1100)):
+                app.sendto(bytes(3)+dest[:-2]+struct.pack("!H",peer.getsockname()[1])+packet,(HOST,int.from_bytes(reply[8:],"big")))
+                data,addr=peer.recvfrom(65536)
+                assert data==packet
+                peer.sendto(data[::-1],addr)
+                assert app.recv(65536)[10:]==packet[::-1]
+        print("PASS Xray SOCKS UDP -> VLESS -> Rust",flush=True)
     udp_proxy_check(core,config,root,vless)
     cert = root / "cert.pem"
     key = root / "key.pem"

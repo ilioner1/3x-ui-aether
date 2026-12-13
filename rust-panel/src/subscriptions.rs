@@ -115,6 +115,7 @@ fn structured(format:Format, link:&str, name:&str, credential:&str, host:&str, p
     }
     match network {
         "tcp"=>{},
+        "xhttp"=>transport["xhttpSettings"]=json!({"mode":get("mode"),"host":get("host"),"path":get("path")}),
         "ws"|"httpupgrade"=>transport[format!("{network}Settings")]=json!({"path":get("path"),"host":get("host")}),
         "grpc"=>transport["grpcSettings"]=json!({"serviceName":get("serviceName"),"authority":get("authority"),"multiMode":get("mode")=="multi"}),
         _=>return Err(bad),
@@ -496,7 +497,7 @@ fn share_link(
     let transport = text(stream, "/network");
     let security = text(stream, "/security");
     if credential.is_empty() || port == 0 || !matches!(protocol, "vless" | "trojan")
-        || !matches!(transport, "tcp" | "ws" | "grpc" | "httpupgrade")
+        || !matches!(transport, "tcp" | "ws" | "grpc" | "httpupgrade" | "xhttp")
         || !matches!(security, "" | "none" | "tls" | "reality")
         || stream.get("finalmask").is_some_and(|mask| !mask.is_null())
         || stream["externalProxy"].as_array().is_some_and(|entries| !entries.is_empty())
@@ -527,6 +528,16 @@ fn share_link(
             }
             _ => return Err(StatusCode::NOT_IMPLEMENTED),
         }
+    } else if transport == "xhttp" {
+        let opts=&stream["xhttpSettings"];
+        let mode=text(opts,"/mode");
+        if security=="reality" || !matches!(mode,""|"auto"|"packet-up"|"stream-up"|"stream-one")
+            || opts.as_object().is_none_or(|o|o.keys().any(|k|!matches!(k.as_str(),"path"|"mode"|"host"))){
+            return Err(StatusCode::NOT_IMPLEMENTED);
+        }
+        params.insert("mode",if mode.is_empty(){"auto"}else{mode});
+        params.insert("path",opts["path"].as_str().unwrap_or("/"));
+        params.insert("host",text(opts,"/host"));
     } else if transport == "grpc" {
         params.insert("serviceName", text(stream, "/grpcSettings/serviceName"));
         params.insert("authority", text(stream, "/grpcSettings/authority"));
@@ -776,4 +787,16 @@ fn reality_profiles_keep_public_material_and_flow(){
     let proxy=structured(Format::Clash,link,"profile","id","server.test",443).unwrap();
     assert_eq!(proxy["reality-opts"]["short-id"],"12");
     assert_eq!(proxy["flow"],"xtls-rprx-vision");
+}
+
+#[test]
+fn xhttp_subscription_round_trip(){
+    let stream=serde_json::json!({"network":"xhttp","security":"tls","tlsSettings":{"alpn":["h3","h2"]},
+        "xhttpSettings":{"mode":"packet-up","path":"/data","host":"cdn.example.org"}});
+    let link=share_link("vless","id","example.org",443,"test",&stream,&serde_json::json!({}),"sub","").unwrap();
+    let cfg=structured(Format::Json,&link,"test","id","example.org",443).unwrap();
+    let out=&cfg["outbounds"][0]["streamSettings"];
+    assert_eq!(out["xhttpSettings"],stream["xhttpSettings"]);
+    assert_eq!(out["tlsSettings"]["alpn"],stream["tlsSettings"]["alpn"]);
+    assert!(structured(Format::Clash,&link,"test","id","example.org",443).is_err());
 }
