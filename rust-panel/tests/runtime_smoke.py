@@ -40,15 +40,9 @@ def wait_log(process, log, message):
     raise RuntimeError(f"Supervisor did not report {message}: {log.read_text(encoding='utf-8')}")
 
 
-def main():
-    panel = pathlib.Path(sys.argv[1]).resolve(strict=True)
-    xray = pathlib.Path(sys.argv[2]).resolve(strict=True)
-    with tempfile.TemporaryDirectory() as root:
-        path = pathlib.Path(root)
-        work = path / "work"
-        work.mkdir(mode=0o700)
-        aether = path / "aether-test"
-        aether.write_text("""#!/usr/bin/env python3
+def make_aether(path):
+    aether = path / "aether-test"
+    aether.write_text("""#!/usr/bin/env python3
 import socket
 import sys
 import threading
@@ -87,7 +81,18 @@ with socket.socket() as listener:
     while True:
         threading.Thread(target=reply, args=(listener.accept()[0],), daemon=True).start()
 """, encoding="utf-8")
-        aether.chmod(0o700)
+    aether.chmod(0o700)
+    return aether
+
+
+def main():
+    panel = pathlib.Path(sys.argv[1]).resolve(strict=True)
+    xray = pathlib.Path(sys.argv[2]).resolve(strict=True)
+    with tempfile.TemporaryDirectory() as root:
+        path = pathlib.Path(root)
+        work = path / "work"
+        work.mkdir(mode=0o700)
+        aether = make_aether(path)
         port = available_port()
         config = path / "source.json"
         config.write_text(json.dumps({

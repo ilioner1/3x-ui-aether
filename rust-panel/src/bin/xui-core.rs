@@ -471,7 +471,10 @@ fn transport(stream: &Value) -> io::Result<Transport> {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| invalid())?;
         let key = PrivateKeyDer::from_pem_file(string(&cert["keyFile"])?).map_err(|_| invalid())?;
-        let mut cfg = ServerConfig::builder()
+        let provider = tokio_rustls::rustls::crypto::ring::default_provider();
+        let mut cfg = ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| invalid())?
             .with_no_client_auth()
             .with_single_cert(chain, key)
             .map_err(|_| invalid())?;

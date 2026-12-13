@@ -59,6 +59,13 @@ jobs:
           tar -czf xui-native-linux-x86_64.tar.gz -C package xui-rust-panel xui-core README.md xui-native.service LICENSE aether aether-licenses pt
           sha256sum xui-native-linux-x86_64.tar.gz > SHA256SUMS
           sha256sum --check SHA256SUMS
+          mkdir extracted
+          tar -xzf xui-native-linux-x86_64.tar.gz -C extracted
+          test ! -e extracted/frontend-dist
+          test ! -e extracted/xray
+          extracted/xui-core run -test -c ../internal/web/service/config.json
+          python3 tests/panel_upgrade_smoke.py extracted/xui-rust-panel \
+            "$RUNNER_TEMP/x-ui/x-ui" ../internal/web/dist ../internal/web/service/config.json
           cp -a ../internal/web/dist package/frontend-dist
           test -s package/frontend-dist/index.html
           test -s package/frontend-dist/login.html

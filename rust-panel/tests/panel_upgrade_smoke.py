@@ -257,7 +257,7 @@ def exercise_native(rust, candidate, frontend, template, root):
     import threading
     import uuid
     from core_smoke import Echo, transfer, rejected
-    from runtime_smoke import wait_log
+    from runtime_smoke import wait_log, make_aether
 
     core = rust.with_name("xui-core")
     run(core, "run", "-test", "-c", template)
@@ -279,7 +279,7 @@ def exercise_native(rust, candidate, frontend, template, root):
     work.mkdir(mode=0o700)
     log = root / "managed.log"
     command = [rust, "serve-native", candidate, "-", PUBLIC_HOST, str(panel), str(sub),
-               core, root / "no-sidecars-needed", root / "state", work]
+               core, make_aether(root), root / "state", work]
     with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Echo) as echo, process(command, log) as child:
         echo.contacted = threading.Event()
         threading.Thread(target=echo.serve_forever, daemon=True).start()
@@ -347,6 +347,21 @@ def exercise_native(rust, candidate, frontend, template, root):
             ss_id = db.execute("SELECT id FROM inbounds WHERE tag='rust-ss'").fetchone()[0]
         page = submit("manage", {"op":"create","email":"ss-user","inbound":ss_id,"limit":4096})
         assert "ss-user" in page
+        data = {"op":"aether","tag":"peer-test","inbound":ss_id,
+                "uri":"aether://192.0.2.1:1701?protocol=masque&psiphon=chain"}
+        page = submit("manage", dict(data))
+        assert "peer-test" in page
+        try:
+            submit("manage", dict(data,tag="peer-unwanted"))
+        except urllib.error.HTTPError as error:
+            assert error.code == 409
+        else:
+            raise AssertionError("second route for inbound was accepted")
+        with sqlite3.connect(candidate) as db:
+            cfg = json.loads(db.execute("SELECT value FROM settings WHERE key='xrayTemplateConfig'").fetchone()[0])
+            assert [o["tag"] for o in cfg["outbounds"] if o["protocol"]=="aether"] == ["peer-test"]
+            assert cfg["routing"]["rules"][-1] == {"type":"field","inboundTag":["rust-ss"],"outboundTag":"peer-test"}
+        print("PASS atomic Aether pairing and duplicate-route rejection")
         echo.shutdown()
         print("PASS server-rendered console login, logout, inbound creation and client lifecycle")
     print("PASS native SQLite supervisor: concurrent usage, API create, automatic reload and hard quota")
