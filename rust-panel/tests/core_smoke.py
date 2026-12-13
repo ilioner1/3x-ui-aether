@@ -135,16 +135,19 @@ def check(root, echo, core, xray):
                 "users": [{"id": str(USER), "encryption": "none"}],
             }]}}],
         }
-        with running(xray, client, root):
-            with socket.create_connection((HOST, local), timeout=5) as s, s.makefile("rb") as reader:
-                s.sendall(b"\5\1\0")
-                assert reader.read(2) == b"\5\0"
-                s.sendall(b"\5\1\0" + dest)
-                header = reader.read(4)
-                assert header[:2] == b"\5\0"
-                reader.read({1: 4, 4: 16}[header[3]] + 2)
-                s.sendall(payload)
-                assert reader.read(len(payload)) == payload
+        def through_xray():
+            with running(xray, client, root):
+                with socket.create_connection((HOST, local), timeout=5) as s, s.makefile("rb") as reader:
+                    s.sendall(b"\5\1\0")
+                    assert reader.read(2) == b"\5\0"
+                    s.sendall(b"\5\1\0" + dest)
+                    header = reader.read(4)
+                    assert header[:2] == b"\5\0"
+                    reader.read({1: 4, 4: 16}[header[3]] + 2)
+                    s.sendall(payload)
+                    assert reader.read(len(payload)) == payload
+    
+        through_xray()
     cert = root / "cert.pem"
     key = root / "key.pem"
     subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
@@ -187,6 +190,25 @@ def check(root, echo, core, xray):
     print("PASS VLESS TLS, Trojan WebSocket TLS, wrong path and split WebSocket messages")
     for inbound_config in config["inbounds"]:
         inbound_config.pop("streamSettings", None)
+    os.environ["SSL_CERT_FILE"] = str(cert)
+    for name, opts in [
+        ("httpupgrade", {"path": "/test"}),
+        ("grpc", {"serviceName": "check"}),
+        ("grpc", {"serviceName": "check", "multiMode": True}),
+        ("xhttp", {"mode": "stream-one", "path": "/stream"}),
+    ]:
+        print("checking Xray client", name, opts, flush=True)
+        stream = {"network": name, name + "Settings": opts}
+        send = dict(stream)
+        if name == "xhttp":
+            stream.update(security="tls", tlsSettings=tls["tlsSettings"])
+            send.update(security="tls", tlsSettings={"serverName": "localhost", "alpn": ["h2"]})
+        config["inbounds"][0]["streamSettings"] = stream
+        client["outbounds"][0]["streamSettings"] = send
+        with running(core, config, root):
+            through_xray()
+        print("PASS Xray -> Rust", name, opts)
+    config["inbounds"][0].pop("streamSettings")
     echo.contacted.clear()
     config["outbounds"].append({"tag": "missing", "protocol": "socks", "settings": {
         "servers": [{"address": HOST, "port": dead}]}})
