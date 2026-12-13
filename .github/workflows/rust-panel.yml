@@ -15,7 +15,7 @@ jobs:
         working-directory: rust-panel
     steps:
       - uses: actions/checkout@v4
-      - run: rustfmt --edition 2021 --emit stdout src/bin/xui-core.rs
+      - run: rustfmt --edition 2021 --check src/bin/xui-core.rs
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust-panel
@@ -48,6 +48,12 @@ jobs:
       - run: |
           mkdir -p package
           cp target/release/xui-rust-panel target/release/xui-core README.md package/
+          cp xui-native.service package/
+          sed "s|/opt/xui-native/|$PWD/package/|g" xui-native.service > package/check.service
+          systemd-analyze verify "$PWD/package/check.service"
+          tar -czf xui-native-linux-x86_64.tar.gz -C package xui-rust-panel xui-core README.md xui-native.service
+          sha256sum xui-native-linux-x86_64.tar.gz > SHA256SUMS
+          sha256sum --check SHA256SUMS
           cp -a ../internal/web/dist package/frontend-dist
           test -s package/frontend-dist/index.html
           test -s package/frontend-dist/login.html
@@ -57,4 +63,12 @@ jobs:
         with:
           name: xui-rust-panel-preview-linux-x86_64
           path: rust-panel/xui-rust-panel-preview-linux-x86_64.tar.gz*
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xui-native-linux-x86_64
+          path: |
+            rust-panel/xui-native-linux-x86_64.tar.gz
+            rust-panel/SHA256SUMS
           if-no-files-found: error

@@ -320,6 +320,13 @@ def exercise_native(rust, candidate, frontend, template, root):
         page = submit("manage", {"op": "create", "email": "web-user", "inbound": inbound, "limit": 200})
         assert "web-user" in page
         assert "web-user" not in submit("manage", {"op": "delete", "email": "web-user", "confirm": "web-user"})
+        page = submit("manage", {"op":"inbound","listen":"127.0.0.1","protocol":"shadowsocks",
+                                 "tag":"rust-ss","port":free_port(),"stream":'{"network":"tcp"}'})
+        assert "rust-ss" in page
+        with sqlite3.connect(candidate) as db:
+            ss_id = db.execute("SELECT id FROM inbounds WHERE tag='rust-ss'").fetchone()[0]
+        page = submit("manage", {"op":"create","email":"ss-user","inbound":ss_id,"limit":4096})
+        assert "ss-user" in page
         echo.shutdown()
         print("PASS server-rendered console login, logout, inbound creation and client lifecycle")
     print("PASS native SQLite supervisor: concurrent usage, API create, automatic reload and hard quota")

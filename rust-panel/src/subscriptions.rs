@@ -54,7 +54,66 @@ fn internal(_: impl std::fmt::Display) -> StatusCode {
     StatusCode::INTERNAL_SERVER_ERROR
 }
 
+#[derive(serde::Deserialize, Clone, Copy, Default, PartialEq)]
+#[serde(rename_all="lowercase")]
+enum Format { #[default] Raw, Json, Clash }
+#[derive(serde::Deserialize)]
+struct Options { #[serde(default)] format: Format }
+
+fn structured(format:Format, link:&str, name:&str, credential:&str, host:&str, port:u16)->Result<Value> {
+    use serde_json::json;
+    let bad=StatusCode::NOT_IMPLEMENTED;
+    let uri=url::Url::parse(link).map_err(|_|bad)?;
+    let protocol=uri.scheme();
+    if !matches!(protocol,"vless"|"trojan"){return Err(bad);}
+    let fields:BTreeMap<_,_>=uri.query_pairs().into_owned().collect();
+    if fields.keys().any(|k|!matches!(k.as_str(),"security"|"type"|"encryption"|"sni"|"fp"|"alpn"|"path"|"host"|"serviceName"|"mode"|"authority")){return Err(bad);}
+    let get=|key:&str|fields.get(key).map(String::as_str).unwrap_or("");
+    if !matches!(get("encryption"),""|"none")||!matches!(get("security"),"none"|"tls"){return Err(bad);}
+    let tls=get("security")=="tls";
+    let network=get("type");
+    let host=host.trim_start_matches('[').trim_end_matches(']');
+    let sni=if get("sni").is_empty(){host}else{get("sni")};
+    let alpn:Vec<_>=get("alpn").split(',').filter(|s|!s.is_empty()).collect();
+    if format==Format::Clash {
+        if protocol=="trojan"&&!tls{return Err(bad);}
+        let mut item=json!({"name":name,"type":protocol,"server":host,"port":port,"network":network,"udp":false});
+        if protocol=="vless"{item["uuid"]=json!(credential);item["tls"]=json!(tls);}
+        else{item["password"]=json!(credential);}
+        if tls {
+            item[if protocol=="trojan"{"sni"}else{"servername"}]=json!(sni);
+            if !alpn.is_empty(){item["alpn"]=json!(alpn);}
+            if !get("fp").is_empty(){item["client-fingerprint"]=json!(get("fp"));}
+        }
+        match network {
+            "tcp"=>{},
+            "ws"=>{item["ws-opts"]=json!({"path":get("path")});
+              if !get("host").is_empty(){item["ws-opts"]["headers"]=json!({"Host":get("host")});}},
+            "grpc" if get("mode").is_empty()&&get("authority").is_empty()=>item["grpc-opts"]=json!({"grpc-service-name":get("serviceName")}),
+            _=>return Err(bad),
+        }
+        return Ok(item);
+    }
+    let mut transport=json!({"network":network,"security":get("security")});
+    if tls{
+        transport["tlsSettings"]=json!({"serverName":sni});
+        if !alpn.is_empty(){transport["tlsSettings"]["alpn"]=json!(alpn);}
+        if !get("fp").is_empty(){transport["tlsSettings"]["fingerprint"]=json!(get("fp"));}
+    }
+    match network {
+        "tcp"=>{},
+        "ws"|"httpupgrade"=>transport[format!("{network}Settings")]=json!({"path":get("path"),"host":get("host")}),
+        "grpc"=>transport["grpcSettings"]=json!({"serviceName":get("serviceName"),"authority":get("authority"),"multiMode":get("mode")=="multi"}),
+        _=>return Err(bad),
+    }
+    let settings=if protocol=="vless"{
+        json!({"vnext":[{"address":host,"port":port,"users":[{"id":credential,"encryption":"none"}]}]})
+    }else{json!({"servers":[{"address":host,"port":port,"password":credential}]})};
+    Ok(json!({"remarks":name,"outbounds":[{"tag":"proxy","protocol":protocol,"settings":settings,"streamSettings":transport}]}))
+}
+
 async fn raw_subscription(
+    axum::extract::Query(options): axum::extract::Query<Options>,
     State(state): State<SubscriptionState>, RoutePath(id): RoutePath<String>,
 ) -> Result<Response> {
     if id.trim().is_empty() || id.len() > 512 {
@@ -62,13 +121,13 @@ async fn raw_subscription(
     }
     let (body, mut headers) = tokio::task::spawn_blocking(move || {
         let mut db = open(&state.database).map_err(internal)?;
-        render(&mut db, &id, &state.host)
+        render(&mut db, &id, &state.host, options.format)
     }).await.map_err(internal)??;
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok((headers, body).into_response())
 }
 
-fn render(db: &mut Connection, id: &str, host: &str) -> Result<(String, HeaderMap)> {
+fn render(db: &mut Connection, id: &str, host: &str, format:Format) -> Result<(String, HeaderMap)> {
     let tx = db.transaction().map_err(internal)?;
     let enabled = |key: &str, default| setting(&tx, key).map_err(internal)
         .map(|value| value.map_or(default, |value| matches!(value.as_str(), "true" | "1")));
@@ -100,6 +159,7 @@ fn render(db: &mut Connection, id: &str, host: &str) -> Result<(String, HeaderMa
     }
 
     let mut output = String::new();
+    let mut items=Vec::new();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(internal)?;
     let now = i64::try_from(now.as_millis()).map_err(internal)?;
     let global: bool = tx.query_row(
@@ -183,6 +243,9 @@ fn render(db: &mut Connection, id: &str, host: &str) -> Result<(String, HeaderMa
                 share_link(&protocol, &credential, &destination, port, &label,
                     &stream, &settings, id, if disable_flow { "" } else { &flow })?
             };
+            if format!=Format::Raw{
+                items.push(structured(format,&link,&format!("{count} - {label}"),&credential,&destination,port)?);
+            }
             output.push_str(&link);
             output.push('\n');
         }
@@ -190,7 +253,12 @@ fn render(db: &mut Connection, id: &str, host: &str) -> Result<(String, HeaderMa
     if output.is_empty() {
         return Err(StatusCode::NOT_FOUND);
     }
-    let headers = metadata(&tx, id, now)?;
+    let mut headers = metadata(&tx, id, now)?;
+    if format!=Format::Raw {
+        let data=if format==Format::Clash{serde_json::json!({"proxies":items})}else{Value::Array(items)};
+        headers.insert(header::CONTENT_TYPE,HeaderValue::from_static("application/json"));
+        return Ok((serde_json::to_string(&data).map_err(internal)?,headers));
+    }
     if enabled("subEncrypt", true)? {
         output = BASE64.encode(output.as_bytes());
     }
@@ -569,7 +637,7 @@ mod tests {
                  '{}','',NULL,'custom','cdn.example.test',1,0,1,0);
         "#).unwrap();
         let app = preview(&db_path, "example.test").unwrap();
-        let request = |path| axum::http::Request::builder().uri(path)
+        let request = |path:&str| axum::http::Request::builder().uri(path)
             .body(axum::body::Body::empty()).unwrap();
         let response = app.clone().oneshot(request("/legacy/sub/old-id")).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -579,6 +647,19 @@ mod tests {
         let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
         let decoded = String::from_utf8(BASE64.decode(&body).unwrap()).unwrap();
         assert_eq!(decoded, "vless://existing-uuid@cdn.example.test:2083?encryption=none&host=&path=%2Ffixed&security=tls&type=ws#Office\n");
+        for format in ["json","clash"] {
+            let uri=format!("/legacy/sub/old-id?format={format}");
+            let response=app.clone().oneshot(request(uri.as_str())).await.unwrap();
+            assert_eq!(response.status(),StatusCode::OK);
+            let payload:Value=serde_json::from_slice(&axum::body::to_bytes(response.into_body(),65536).await.unwrap()).unwrap();
+            if format=="json"{
+                assert_eq!(payload[0]["outbounds"][0]["settings"]["vnext"][0]["users"][0]["id"],"existing-uuid");
+                assert_eq!(payload[0]["outbounds"][0]["streamSettings"]["wsSettings"]["path"],"/fixed");
+            }else{
+                assert_eq!(payload["proxies"][0]["uuid"],"existing-uuid");
+                assert_eq!(payload["proxies"][0]["ws-opts"]["path"],"/fixed");
+            }
+        }
         assert_eq!(app.clone().oneshot(request("/legacy/sub/absent")).await.unwrap().status(), StatusCode::NOT_FOUND);
         db.execute("UPDATE clients SET limit_hwid=1 WHERE id=4", []).unwrap();
         assert_eq!(app.oneshot(request("/legacy/sub/old-id")).await.unwrap().status(), StatusCode::NOT_IMPLEMENTED);
