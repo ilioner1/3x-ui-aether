@@ -78,6 +78,11 @@ pub(crate) fn create(db: &mut Connection, binary: &Path, input: CreateClient, no
     if client.id.is_empty() {
         client.id = std::mem::take(&mut client.uuid);
     }
+    let flow=match client.additional.remove("flow"){
+        None|Some(Value::Null)=>String::new(),
+        Some(Value::String(v)) if v.is_empty()||v=="xtls-rprx-vision"=>v,
+        _=>return Err(StatusCode::UNPROCESSABLE_ENTITY),
+    };
     let valid_defaults = client.additional.iter().all(|(key, value)| is_ui_default(key, value));
     if !valid_defaults || (!client.uuid.is_empty() && client.uuid != client.id) || client.tg_id < 0 {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
@@ -120,6 +125,13 @@ pub(crate) fn create(db: &mut Connection, binary: &Path, input: CreateClient, no
             "expiryTime": client.expiry_time, "enable": client.enable, "comment": client.comment,
             "created_at":now_ms, "updated_at":now_ms, "tgId":client.tg_id,
         });
+        if !flow.is_empty(){
+            let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM inbounds WHERE id=?1 AND protocol='vless'
+                AND COALESCE(disable_flow,0)=0 AND json_extract(stream_settings,'$.network')='tcp'
+                AND json_extract(stream_settings,'$.security') IN ('tls','reality'))",[inbound],|r|r.get(0)).map_err(invalid)?;
+            if !valid{return Err(StatusCode::UNPROCESSABLE_ENTITY);}
+            entry["flow"]=json!(flow);
+        }
         let (key, secret) = match protocol.as_str() {
             "vless" | "vmess" => {
                 if client.id.is_empty() { client.id = uuid()?; }
@@ -151,7 +163,7 @@ pub(crate) fn create(db: &mut Connection, binary: &Path, input: CreateClient, no
     let id = tx.last_insert_rowid();
     for (inbound, settings) in changes {
         tx.execute("INSERT INTO client_inbounds (client_id,inbound_id,flow_override,created_at)
-                    VALUES (?1,?2,'',?3)", params![id,inbound,now_ms]).map_err(internal)?;
+                    VALUES (?1,?2,?4,?3)", params![id,inbound,now_ms,flow]).map_err(internal)?;
         tx.execute("UPDATE inbounds SET settings=?2 WHERE id=?1", (inbound, settings)).map_err(internal)?;
     }
     tx.execute(

@@ -661,6 +661,7 @@ async fn pump(
             n
         };
         sink.write_all(&buf[..admitted]).await?;
+        sink.flush().await?;
         require(admitted == n)?;
         prefix = 0;
         filter = false;

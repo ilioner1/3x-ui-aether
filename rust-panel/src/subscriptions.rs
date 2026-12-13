@@ -67,20 +67,29 @@ fn structured(format:Format, link:&str, name:&str, credential:&str, host:&str, p
     let protocol=uri.scheme();
     if !matches!(protocol,"vless"|"trojan"){return Err(bad);}
     let fields:BTreeMap<_,_>=uri.query_pairs().into_owned().collect();
-    if fields.keys().any(|k|!matches!(k.as_str(),"security"|"type"|"encryption"|"sni"|"fp"|"alpn"|"path"|"host"|"serviceName"|"mode"|"authority")){return Err(bad);}
+    if fields.keys().any(|k|!matches!(k.as_str(),"security"|"type"|"encryption"|"sni"|"fp"|"alpn"|"path"|"host"|"serviceName"|"mode"|"authority"|"pbk"|"sid"|"spx"|"support-x25519mlkem768"|"flow")){return Err(bad);}
     let get=|key:&str|fields.get(key).map(String::as_str).unwrap_or("");
-    if !matches!(get("encryption"),""|"none")||!matches!(get("security"),"none"|"tls"){return Err(bad);}
+    if !matches!(get("encryption"),""|"none")||!matches!(get("security"),"none"|"tls"|"reality"){return Err(bad);}
+    let reality=get("security")=="reality";
     let tls=get("security")=="tls";
+    let vision=get("flow")=="xtls-rprx-vision";
+    if (reality&&(get("pbk").is_empty()||get("sni").is_empty()))||
+        (!get("flow").is_empty()&&(!vision||protocol!="vless"||(!tls&&!reality)||get("type")!="tcp")){return Err(bad);}
     let network=get("type");
     let host=host.trim_start_matches('[').trim_end_matches(']');
     let sni=if get("sni").is_empty(){host}else{get("sni")};
     let alpn:Vec<_>=get("alpn").split(',').filter(|s|!s.is_empty()).collect();
     if format==Format::Clash {
-        if protocol=="trojan"&&!tls{return Err(bad);}
+        if protocol=="trojan"&&!tls&&!reality{return Err(bad);}
         let mut item=json!({"name":name,"type":protocol,"server":host,"port":port,"network":network,"udp":false});
-        if protocol=="vless"{item["uuid"]=json!(credential);item["tls"]=json!(tls);}
+        if protocol=="vless"{item["uuid"]=json!(credential);item["tls"]=json!(tls||reality);}
         else{item["password"]=json!(credential);}
-        if tls {
+        if reality{
+            item["reality-opts"]=json!({"public-key":get("pbk"),"short-id":get("sid")});
+            item["client-fingerprint"]=json!("chrome");
+        }
+        if vision{item["flow"]=json!(get("flow"));}
+        if tls||reality {
             item[if protocol=="trojan"{"sni"}else{"servername"}]=json!(sni);
             if !alpn.is_empty(){item["alpn"]=json!(alpn);}
             if !get("fp").is_empty(){item["client-fingerprint"]=json!(get("fp"));}
@@ -95,6 +104,10 @@ fn structured(format:Format, link:&str, name:&str, credential:&str, host:&str, p
         return Ok(item);
     }
     let mut transport=json!({"network":network,"security":get("security")});
+    if reality{
+        transport["realitySettings"]=json!({"serverName":sni,"publicKey":get("pbk"),"shortId":get("sid"),
+            "spiderX":get("spx"),"fingerprint":if get("fp").is_empty(){"chrome"}else{get("fp")}});
+    }
     if tls{
         transport["tlsSettings"]=json!({"serverName":sni});
         if !alpn.is_empty(){transport["tlsSettings"]["alpn"]=json!(alpn);}
@@ -106,9 +119,10 @@ fn structured(format:Format, link:&str, name:&str, credential:&str, host:&str, p
         "grpc"=>transport["grpcSettings"]=json!({"serviceName":get("serviceName"),"authority":get("authority"),"multiMode":get("mode")=="multi"}),
         _=>return Err(bad),
     }
-    let settings=if protocol=="vless"{
+    let mut settings=if protocol=="vless"{
         json!({"vnext":[{"address":host,"port":port,"users":[{"id":credential,"encryption":"none"}]}]})
     }else{json!({"servers":[{"address":host,"port":port,"password":credential}]})};
+    if vision{settings["vnext"][0]["users"][0]["flow"]=json!(get("flow"));}
     Ok(json!({"remarks":name,"outbounds":[{"tag":"proxy","protocol":protocol,"settings":settings,"streamSettings":transport}]}))
 }
 
@@ -750,4 +764,16 @@ mod tests {
         assert!(!reality.contains("never-link"));
         assert_eq!(share_link("vless", "id", "example.test", 443, "", &json!({"network":"ws","security":"reality"}), &json!({}), "sub-id", ""), Err(StatusCode::NOT_IMPLEMENTED));
     }
+}
+
+#[test]
+fn reality_profiles_keep_public_material_and_flow(){
+    let link="vless://id@server.test:443?security=reality&type=tcp&flow=xtls-rprx-vision&pbk=abc&sid=12&sni=endpoint.test&fp=chrome&spx=%2F";
+    let profile=structured(Format::Json,link,"profile","id","server.test",443).unwrap();
+    let out=&profile["outbounds"][0];
+    assert_eq!(out["streamSettings"]["realitySettings"]["publicKey"],"abc");
+    assert_eq!(out["settings"]["vnext"][0]["users"][0]["flow"],"xtls-rprx-vision");
+    let proxy=structured(Format::Clash,link,"profile","id","server.test",443).unwrap();
+    assert_eq!(proxy["reality-opts"]["short-id"],"12");
+    assert_eq!(proxy["flow"],"xtls-rprx-vision");
 }

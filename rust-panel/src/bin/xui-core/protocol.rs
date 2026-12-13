@@ -77,7 +77,10 @@ impl Protocol {
             _=>return Err(invalid()),
         };
         let raw=json!([{"address":bind.to_string(),"protocol":outer}]).to_string();
-        let h=Handler::parse(&raw).map_err(|_|invalid())?;
+        let h=Handler::parse(&raw).map_err(|e|{
+            if std::env::var_os("XUI_DIAGNOSTIC").is_some(){eprintln!("Protocol setup: {:?}",e.kind());}
+            invalid()
+        })?;
         Ok(Self{handler:user.as_ref().map(|_|h),user})
     }
 

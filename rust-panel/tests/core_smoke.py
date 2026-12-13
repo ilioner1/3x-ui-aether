@@ -101,6 +101,35 @@ def many_routes(root, core):
     print("PASS 72 requests across 24 independently identified local SOCKS exits")
 
 
+def udp_proxy_check(core,config,root,port):
+    import copy
+    cfg=copy.deepcopy(config)
+    with socket.socket() as listener, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as peer:
+        listener.bind((HOST,0))
+        listener.listen()
+        listener.settimeout(5)
+        peer.bind((HOST,0))
+        peer.settimeout(5)
+        cfg["outbounds"]=[{"protocol":"socks","tag":"proxy","settings":{"servers":[{"address":HOST,"port":listener.getsockname()[1]}]}}]
+        with running(core,cfg,root),socket.create_connection((HOST,port),timeout=5) as c:
+            ip=socket.inet_aton("192.0.2.12")
+            c.sendall(b"\0"+USER.bytes+b"\x00\x02\x01\xbb\x01"+ip)
+            with listener.accept()[0] as proxy,proxy.makefile("rb") as reader,c.makefile("rb") as incoming:
+                proxy.settimeout(5)
+                assert reader.read(3)==bytes([5,1,0])
+                proxy.sendall(bytes([5,0]))
+                assert reader.read(10)==bytes([5,3,0,1])+bytes(6)
+                proxy.sendall(bytes([5,0,0,1])+socket.inet_aton(HOST)+struct.pack("!H",peer.getsockname()[1]))
+                assert incoming.read(2)==bytes(2)
+                c.sendall(b"\0\x04test")
+                msg,addr=peer.recvfrom(100)
+                assert msg==bytes([0,0,0,1])+ip+b"\x01\xbbtest"
+                peer.sendto(msg[:2]+b"\x01"+msg[3:-4]+b"fake",addr)
+                peer.sendto(msg[:-4]+b"back",addr)
+                assert incoming.read(6)==b"\0\x04back"
+    print("PASS VLESS -> SOCKS5 UDP association, destination and fragment checks",flush=True)
+
+
 def check(root, echo, core, xray):
     ports = set()
     while len(ports) < 5:
@@ -161,6 +190,7 @@ def check(root, echo, core, xray):
                     assert reader.read(len(payload)) == payload
     
         through_xray()
+    udp_proxy_check(core,config,root,vless)
     cert = root / "cert.pem"
     key = root / "key.pem"
     subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",

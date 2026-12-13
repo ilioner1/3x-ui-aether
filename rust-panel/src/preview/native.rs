@@ -148,6 +148,10 @@ pub(super) async fn dashboard(state: Preview, csrf: &str) -> HttpResult<Html<Str
                                 @if item.enabled { option value=(item.id) {(item.tag)} }
                             }
                         }}
+                        label {"جریان VLESS" select name="flow" {
+                            option value="" {"عادی"}
+                            option value="xtls-rprx-vision" {"Vision · TCP + REALITY / TLS"}
+                        }}
                         button name="op" value="create" {"ساخت مشتری"}
                     }
                 }
@@ -236,6 +240,7 @@ pub(super) struct Action {
     port: u16,
     stream: String,
     uri: String,
+    flow: String,
 }
 fn add_inbound(db: &mut Connection, core: &Path, input: Action, owner: i64) -> HttpResult<()> {
     let invalid = StatusCode::UNPROCESSABLE_ENTITY;
@@ -306,7 +311,7 @@ pub(super) async fn manage(
             "routing"=>save_xray_settings(db,&core,XraySettingsForm{xray_setting:input.template,outbound_test_url:input.url}),
             "inbound"=>add_inbound(db,&core,input,owner),
             "create"=>{
-                let client=serde_json::from_value(json!({"client":{"email":input.email,"totalGB":input.limit},"inboundIds":[input.inbound]})).map_err(|_|invalid)?;
+                let client=serde_json::from_value(json!({"client":{"email":input.email,"totalGB":input.limit,"flow":input.flow},"inboundIds":[input.inbound]})).map_err(|_|invalid)?;
                 crate::client_write::create(db,&core,client,unix_time_millis()?)
             }
             "enable"|"disable"|"quota"=>{
