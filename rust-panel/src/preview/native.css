@@ -1,0 +1,26 @@
+* {box-sizing:border-box}
+body {margin:0;background:#f4f6fa;color:#152338;font:16px/1.8 Tahoma,Arial,sans-serif}
+main {max-width:1080px;margin:auto;padding:20px}
+header,nav,form {display:flex;align-items:center;flex-wrap:wrap;gap:14px}
+header {justify-content:space-between}
+a {color:#2056b6;text-decoration:none}
+a:hover {text-decoration:underline}
+h1,h2 {margin:0;font-size:1.25rem}
+h2 {margin-bottom:14px}
+section {padding:24px;margin:20px auto;background:white;border:1px solid #dce2ec;border-radius:14px}
+summary {cursor:pointer;padding:12px 0;color:#163357;overflow-wrap:anywhere}
+summary span {display:inline-block;font-size:.88rem;color:#4b6078;margin-inline-start:18px}
+details {border-top:1px solid #e1e6ee}
+form {align-items:flex-end;margin-block:14px}
+input,textarea,select,button {display:block;font:inherit;padding:8px 12px;border:1px solid #c9d2e2;border-radius:8px;max-width:100%;background:white;color:inherit}
+label {font-size:.9rem;max-width:100%}
+textarea,label:has(textarea){width:100%}
+textarea {font:14px/1.55 monospace;background:#f9fbff}
+button {cursor:pointer;background:#2056b6;color:white;border:0}
+button:hover {filter:brightness(.9)}
+.secondary {background:#e6eefb;color:#173a73}
+.danger {background:#a62d3a}
+.login {max-width:420px;margin:12vh auto}
+.login label,.login input,.login button {width:100%}
+[role=alert]{color:#a62d3a}
+@media(max-width:600px){main{padding:12px}section{padding:14px}nav{order:3;width:100%}form>label,input,select{width:100%}}

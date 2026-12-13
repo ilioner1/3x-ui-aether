@@ -1,0 +1,98 @@
+name: Rust panel
+on:
+  push:
+    branches: [feat/rust-panel-backend]
+    paths: ['rust-panel/**', 'frontend/**', 'internal/web/service/config.json', '.github/workflows/rust-panel.yml']
+  pull_request:
+    paths: ['rust-panel/**', 'frontend/**', 'internal/web/service/config.json', '.github/workflows/rust-panel.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust-panel
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash prepare-protocols.sh
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-panel
+          cache-on-failure: true
+      - run: cargo test --all-targets
+      - run: CARGO_PROFILE_DEV_DEBUG=0 cargo build --bins
+      - name: Test native protocols before packaging
+        env:
+          LEGACY_RELEASE: https://github.com/ilioner1/3x-ui-aether/releases/download/v3.11.0-aether.16/x-ui-linux-amd64.tar.gz
+          LEGACY_SHA256: 1de4f53281e00c873ecad80b3c5d533a7c655e43ead2bbc2ff986470adb8b7f4
+        run: |
+          curl -fsSL --retry 3 "$LEGACY_RELEASE" -o "$RUNNER_TEMP/legacy.tar.gz"
+          echo "$LEGACY_SHA256  $RUNNER_TEMP/legacy.tar.gz" | sha256sum --check
+          tar -xf "$RUNNER_TEMP/legacy.tar.gz" -C "$RUNNER_TEMP"
+          XUI_DIAGNOSTIC=1 python3 tests/core_smoke.py target/debug/xui-core "$RUNNER_TEMP/x-ui/bin/xray-linux-amd64"
+      - run: cargo build --release
+      - name: Smoke test against the Xray from the existing panel release
+        env:
+          LEGACY_RELEASE: https://github.com/ilioner1/3x-ui-aether/releases/download/v3.11.0-aether.16/x-ui-linux-amd64.tar.gz
+          LEGACY_SHA256: 1de4f53281e00c873ecad80b3c5d533a7c655e43ead2bbc2ff986470adb8b7f4
+        run: |
+          curl -fsSL --retry 3 "$LEGACY_RELEASE" -o "$RUNNER_TEMP/legacy.tar.gz"
+          echo "$LEGACY_SHA256  $RUNNER_TEMP/legacy.tar.gz" | sha256sum --check
+          tar -xf "$RUNNER_TEMP/legacy.tar.gz" -C "$RUNNER_TEMP"
+          python3 tests/runtime_smoke.py target/release/xui-rust-panel "$RUNNER_TEMP/x-ui/bin/xray-linux-amd64"
+      - name: Verify native Rust transport and SQLite supervisor integration
+        run: |
+          python3 tests/core_smoke.py target/release/xui-core "$RUNNER_TEMP/x-ui/bin/xray-linux-amd64"
+          python3 tests/runtime_smoke.py target/release/xui-rust-panel target/release/xui-core
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci && npm run build
+        working-directory: frontend
+      - name: Smoke test staged panel on the released panel database
+        run: |
+          python3 tests/panel_upgrade_smoke.py target/release/xui-rust-panel \
+            "$RUNNER_TEMP/x-ui/x-ui" ../internal/web/dist ../internal/web/service/config.json
+      - run: |
+          mkdir -p package
+          cp target/release/xui-rust-panel target/release/xui-core README.md package/
+          cp xui-native.service ../LICENSE package/
+          cp vendor/shoes/LICENSE package/LICENSE-shoes
+          cp -a "$RUNNER_TEMP/x-ui/bin/"{aether,aether-licenses,pt} package/
+          test -x package/aether
+          test -x package/pt/psiphon-tunnel-core
+          package/aether --help > "$RUNNER_TEMP/aether-help"
+          grep -q -- '--masque' "$RUNNER_TEMP/aether-help"
+          sed "s|/opt/xui-native/|$PWD/package/|g" xui-native.service > package/check.service
+          systemd-analyze verify "$PWD/package/check.service"
+          tar -czf xui-native-linux-x86_64.tar.gz -C package xui-rust-panel xui-core README.md xui-native.service LICENSE LICENSE-shoes aether aether-licenses pt
+          sha256sum xui-native-linux-x86_64.tar.gz > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          mkdir extracted
+          tar -xzf xui-native-linux-x86_64.tar.gz -C extracted
+          test ! -e extracted/frontend-dist
+          test ! -e extracted/xray
+          extracted/xui-core run -test -c ../internal/web/service/config.json
+          python3 tests/panel_upgrade_smoke.py extracted/xui-rust-panel \
+            "$RUNNER_TEMP/x-ui/x-ui" ../internal/web/dist ../internal/web/service/config.json
+          cp -a ../internal/web/dist package/frontend-dist
+          test -s package/frontend-dist/index.html
+          test -s package/frontend-dist/login.html
+          tar -czf xui-rust-panel-preview-linux-x86_64.tar.gz -C package xui-rust-panel xui-core README.md frontend-dist
+          sha256sum xui-rust-panel-preview-linux-x86_64.tar.gz > xui-rust-panel-preview-linux-x86_64.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xui-rust-panel-preview-linux-x86_64
+          path: rust-panel/xui-rust-panel-preview-linux-x86_64.tar.gz*
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xui-native-linux-x86_64
+          path: |
+            rust-panel/xui-native-linux-x86_64.tar.gz
+            rust-panel/SHA256SUMS
+          if-no-files-found: error

@@ -1,0 +1,43 @@
+name: Publish pinned Rust preview
+on:
+  push:
+    branches: [feat/rust-panel-backend]
+    paths: ['.github/workflows/publish-rust-preview-18abd74.yml']
+permissions: {}
+jobs:
+  publish:
+    if: github.repository == 'ilioner1/3x-ui-aether'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SOURCE_SHA: 18abd74ebff301410429762db7e87218a7f4b6c8
+      SOURCE_RUN: '46754656148'
+      ARTIFACT_ID: '15545232450'
+      ARTIFACT_SHA: 90a2cbe13897215a06d5f8510d6202ef3fde556504a144e21bcb5cb4740da97d
+      TAG: rust-preview-18abd74
+    steps:
+      - name: Verify the tested package and publish it as a prerelease
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN" |
+            jq -e --arg sha "$SOURCE_SHA" '.head_sha == $sha and .conclusion == "success"'
+          gh api "repos/$GH_REPO/actions/artifacts/$ARTIFACT_ID" |
+            jq -e --arg sha "$ARTIFACT_SHA" --argjson run "$SOURCE_RUN" \
+              '.workflow_run.id == $run and .digest == ("sha256:" + $sha) and .expired == false'
+          gh run download "$SOURCE_RUN" --name xui-rust-panel-preview-linux-x86_64 --dir "$RUNNER_TEMP/rust-preview"
+          cd "$RUNNER_TEMP/rust-preview"
+          filename=xui-rust-panel-preview-linux-x86_64.tar.gz
+          sha256sum --strict -c "$filename.sha256"
+          cat >"$RUNNER_TEMP/rust-release-notes.md" <<'NOTES'
+          Linux x86_64 preview for a separate, staged SQLite copy. See the bundled README for the staged panel, raw subscriptions, Xray/Aether supervisor, and restricted-owner account setup. The legacy production service updater is outside this preview's scope.
+
+          Build and integration checks: https://github.com/ilioner1/3x-ui-aether/actions/runs/46754656148
+          NOTES
+          gh release create "$TAG" "$filename" "$filename.sha256" \
+            --target "$SOURCE_SHA" --prerelease --latest=false \
+            --title "Rust panel preview (18abd74)" --notes-file "$RUNNER_TEMP/rust-release-notes.md"
