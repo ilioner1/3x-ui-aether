@@ -28,7 +28,7 @@ jobs:
         working-directory: upstream/aether
         run: |
           python3 ../../carrier/patch.py
-          cargo test --release --locked --lib xui_auto::tests
+          cargo test --release --locked --lib xui_auto -- --test-threads=1
           cargo build --release --locked --bin aether
           target/release/aether --help > /tmp/usage 2>&1
           grep -q -- '--masque-sni' /tmp/usage
@@ -36,10 +36,13 @@ jobs:
         run: |
           bash -n carrier/update.sh
           mkdir package
-          cp upstream/aether/target/release/aether upstream/LICENSE carrier/* package/
+          cp upstream/aether/target/release/aether upstream/LICENSE carrier/{patch.py,xui_auto.rs,update.sh} package/
           cd package
           sha256sum aether update.sh patch.py xui_auto.rs LICENSE > SHA256SUMS
           cat SHA256SUMS
+          cp ../carrier/test-install.sh .
+          bash test-install.sh
+          rm test-install.sh
       - uses: actions/upload-artifact@v4
         with:
           name: aether-auto-linux-amd64

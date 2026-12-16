@@ -30,3 +30,36 @@ replace("lib",src[i:j],"""    let mut hop = xui_auto::connect(
     ).await?;
 
 """)
+
+marker="    #[tokio::test]\n    async fn the_masque_handshakes_send_the_masque_sni_and_keep_the_authority()"
+replace("lib",marker,"""    #[tokio::test]
+    async fn xui_auto_local_carriers() {
+        let _setting = upstream::hold_setting().await;
+        let _options = tls::hold_options().await;
+        let identity = account::handshake_identity();
+        std::env::set_var("XUI_MASQUE_SNI", "chatgpt.com");
+        for tcp_only in [false,true] {
+            let (addr,reached)=if tcp_only { h2_masque_server().await } else { h3_masque_server().await };
+            let _drop_udp=if tcp_only {Some(tokio::net::UdpSocket::bind(addr).await.unwrap())}else{None};
+            let mut tried=Vec::new();
+            {
+                let dial=crate::xui_auto::connect(true,true,std::time::Duration::from_secs(3),|h2,d|{
+                    tried.push(h2);
+                    establish_masque(&identity,addr,None,h2,carrier_mtu(h2),quic::MAX_DATAGRAM_SIZE,true,d,"auto-test")
+                });
+                let (name,authority)=tokio::select!{
+                    biased;
+                    r=reached=>r.unwrap(),
+                    _=dial=>panic!("no CONNECT request received"),
+                    _=tokio::time::sleep(std::time::Duration::from_secs(10))=>panic!("timeout"),
+                };
+                assert_eq!(name.as_deref(),Some("chatgpt.com"));
+                assert_eq!(authority,if tcp_only {"cloudflareaccess.com:443"}else{"cloudflareaccess.com"});
+            }
+            assert_eq!(tried,if tcp_only {vec![false,true]}else{vec![false]});
+        }
+        std::env::remove_var("XUI_MASQUE_SNI");
+    }
+
+"""+marker)
+replace("lib","let retried = match last_good_peer {","let retried = match if xui_auto::enabled() && forced.is_some() { None } else { last_good_peer } {")
