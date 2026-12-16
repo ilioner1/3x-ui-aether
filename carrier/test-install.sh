@@ -8,11 +8,12 @@ cd "$d"
 sha256sum aether update.sh LICENSE patch.py xui_auto.rs > SHA256SUMS
 mkdir -p root/bin/pt
 ln -s "$PWD/aether" root/bin/aether
+export TEST_ROOT="$d"
 export PATH="$PWD:$PATH"
 cat > systemctl <<'EOF'
 #!/usr/bin/env bash
-echo "$*" >> actions
-if [[ $1 == restart && -f fail ]]; then rm fail; exit 1; fi
+echo "$*" >> "$TEST_ROOT/actions"
+if [[ $1 == restart && -f "$TEST_ROOT/fail" ]]; then rm "$TEST_ROOT/fail"; exit 1; fi
 EOF
 chmod +x systemctl aether
 bash update.sh
